@@ -207,29 +207,31 @@ pub fn compute_input_digest(workspace: &Path, watched_paths: &[String]) -> Resul
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Recompute digests for all non-stale checks with watched paths and mark any
-/// whose inputs changed as stale. Returns the newly marked check ids and
-/// atomically updates active ACs whose latest trusted After/Review check is
-/// stale.
+/// Recompute digests of checks with watched paths. Checks whose inputs changed
+/// become stale, and checks that went stale that way become valid again once
+/// their inputs are back to what was verified. Returns the newly stale ids.
 pub fn refresh_staleness(
     store: &mut Store,
     spec_id: &str,
     workspace: &Path,
 ) -> Result<Vec<String>> {
-    let checks = store.list_checks(spec_id)?;
+    let recoverable = store.recoverable_check_ids(spec_id)?;
     let mut newly_stale = Vec::new();
-    for check in &checks {
-        if check.stale || check.watched_paths.is_empty() {
+    let mut restored = Vec::new();
+    for check in store.list_checks(spec_id)? {
+        if check.watched_paths.is_empty() || (check.stale && !recoverable.contains(&check.id)) {
             continue;
         }
-        let digest = compute_input_digest(workspace, &check.watched_paths)?;
-        if digest != check.input_digest {
-            newly_stale.push(check.id.clone());
+        let matches = compute_input_digest(workspace, &check.watched_paths)? == check.input_digest;
+        match (check.stale, matches) {
+            (false, false) => newly_stale.push(check.id),
+            (true, true) => restored.push(check.id),
+            _ => {}
         }
     }
 
-    if !newly_stale.is_empty() {
-        store.mark_checks_stale_and_reconcile_acs(spec_id, &newly_stale)?;
+    if !newly_stale.is_empty() || !restored.is_empty() {
+        store.update_staleness(spec_id, &newly_stale, &restored)?;
     }
 
     Ok(newly_stale)
@@ -374,5 +376,17 @@ mod tests {
 
         // Second refresh is idempotent.
         assert!(refresh_staleness(&mut store, &spec_id, workspace).unwrap().is_empty());
+        assert!(store.list_checks(&spec_id).unwrap()[0].stale);
+
+        // Restoring the verified content restores the proof.
+        fs::write(workspace.join("watched.txt"), b"v1").unwrap();
+        refresh_staleness(&mut store, &spec_id, workspace).unwrap();
+        assert!(!store.list_checks(&spec_id).unwrap()[0].stale);
+        assert_eq!(store.list_active_acs(&spec_id).unwrap()[0].status, AcStatus::Passing);
+
+        // A check that went stale for another reason stays stale.
+        store.mark_check_stale(&check.id).unwrap();
+        refresh_staleness(&mut store, &spec_id, workspace).unwrap();
+        assert!(store.list_checks(&spec_id).unwrap()[0].stale);
     }
 }

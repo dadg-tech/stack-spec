@@ -12,6 +12,7 @@ use crate::model::{
     DeadEnd, Decision, Edge, EdgeKind, FtsHit, Spec, SpecStatus,
 };
 use crate::scope::glob_matches_paths;
+use crate::verify::approval::{is_approved, validate_contract};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -130,6 +131,104 @@ pub fn guardrails(
         other_active,
         rendered,
     })
+}
+
+// ---------------------------------------------------------------------------
+// list
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalState {
+    Approved,
+    /// Ready for a person to approve.
+    Waiting,
+    /// Approved before, but the contract has changed since.
+    Changed,
+    /// A criterion lacks a command or watched paths, or there are none.
+    Incomplete,
+}
+
+impl ApprovalState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Waiting => "waiting",
+            Self::Changed => "changed",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpecSummary {
+    pub id: String,
+    pub title: String,
+    pub status: SpecStatus,
+    pub approval: ApprovalState,
+    /// Criteria whose latest result in this checkout passes, as last audited.
+    pub passing: usize,
+    pub criteria: usize,
+    /// Created or checked in this checkout.
+    pub here: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListProjection {
+    pub specs: Vec<SpecSummary>,
+    pub rendered: String,
+}
+
+/// Summarize open specs, or every spec when `all` is set.
+pub fn list(store: &Store, all: bool) -> Result<ListProjection> {
+    let local = store.local_spec_ids()?;
+    let mut specs = Vec::new();
+    for spec in store.list_specs()? {
+        let open = matches!(spec.status, SpecStatus::Draft | SpecStatus::Active);
+        if !open && !all {
+            continue;
+        }
+        let acs = store.list_active_acs(&spec.id)?;
+        let approval = if is_approved(&spec, &acs)? {
+            ApprovalState::Approved
+        } else if spec.approved_digest.is_some() {
+            ApprovalState::Changed
+        } else if open && validate_contract(&spec, &acs).is_ok() {
+            ApprovalState::Waiting
+        } else {
+            ApprovalState::Incomplete
+        };
+        specs.push(SpecSummary {
+            passing: acs.iter().filter(|ac| ac.status == AcStatus::Passing).count(),
+            criteria: acs.len(),
+            here: local.as_ref().is_none_or(|ids| ids.contains(&spec.id)),
+            id: spec.id,
+            title: spec.title,
+            status: spec.status,
+            approval,
+        });
+    }
+    let rendered = if specs.is_empty() {
+        "no specs".to_string()
+    } else {
+        specs
+            .iter()
+            .map(|spec| {
+                format!(
+                    "@spec {} [{}] approval={} passing={}/{}{} \"{}\"",
+                    sanitize(&spec.id),
+                    spec.status,
+                    spec.approval.as_str(),
+                    spec.passing,
+                    spec.criteria,
+                    if spec.here { "" } else { " elsewhere" },
+                    sanitize(&spec.title)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Ok(ListProjection { specs, rendered })
 }
 
 // ---------------------------------------------------------------------------

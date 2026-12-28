@@ -63,6 +63,11 @@ impl Store {
         Self::open(&path)?.with_workspace(workspace)
     }
 
+    /// Checkout this store is tied to, if any.
+    pub fn workspace(&self) -> Option<&Path> {
+        self.workspace.as_deref().map(Path::new)
+    }
+
     /// Limit recorded and listed checks to one checkout.
     pub fn with_workspace(mut self, workspace: &Path) -> Result<Self> {
         self.workspace = Some(paths::canonical_workspace_str(workspace)?);
@@ -268,12 +273,8 @@ impl Store {
         }
         let checks = self.list_checks(spec_id)?;
         for ac in acs.iter_mut().filter(|ac| ac.status != AcStatus::Waived) {
-            ac.status = match latest_trusted_result(&checks, &ac.id) {
-                None => AcStatus::Pending,
-                Some(check) if check.stale => AcStatus::Stale,
-                Some(check) if check.passed => AcStatus::Passing,
-                Some(_) => AcStatus::Failing,
-            };
+            ac.status =
+                latest_trusted_result(&checks, &ac.id).map_or(AcStatus::Pending, result_status);
         }
         Ok(())
     }
@@ -314,7 +315,7 @@ impl Store {
                     ac.id
                 ],
             )?;
-            tx.execute("UPDATE checks SET stale = 1 WHERE ac_id = ?1", [&ac.id])?;
+            tx.execute("UPDATE checks SET stale = 1, recoverable = 0 WHERE ac_id = ?1", [&ac.id])?;
             index_ac(&tx, ac)?;
         }
         let changed = tx.execute(
@@ -401,50 +402,58 @@ impl Store {
         Ok(())
     }
 
-    /// Atomically mark checks stale and reconcile active AC statuses in one
-    /// `BEGIN IMMEDIATE` transaction. Any active AC whose latest trusted
-    /// (`harness`/`ci`) After/Review check is stale becomes `Stale`. Returns the
-    /// ids of ACs whose status was updated to `Stale`.
-    pub fn mark_checks_stale_and_reconcile_acs(
+    /// Stale checks whose only problem is that watched files changed.
+    pub fn recoverable_check_ids(&self, spec_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM checks WHERE spec_id = ?1 AND stale = 1 AND recoverable = 1")?;
+        let ids = stmt
+            .query_map([spec_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
+    }
+
+    /// Atomically mark checks stale because their inputs changed, restore ones
+    /// whose inputs are back, and bring the stored status of the criteria they
+    /// belong to in line with their latest trusted check.
+    pub fn update_staleness(
         &mut self,
         spec_id: &str,
-        stale_check_ids: &[String],
-    ) -> Result<Vec<String>> {
+        stale_ids: &[String],
+        restored_ids: &[String],
+    ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for check_id in stale_check_ids {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM checks WHERE id = ?1 AND spec_id = ?2)",
-                params![check_id, spec_id],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                return Err(SpecError::NotFound(format!("check {check_id}")));
-            }
+        for check_id in stale_ids {
             tx.execute(
-                "UPDATE checks SET stale = 1 WHERE id = ?1 AND spec_id = ?2 AND stale = 0",
+                "UPDATE checks SET stale = 1, recoverable = 1 WHERE id = ?1 AND spec_id = ?2 AND stale = 0",
+                params![check_id, spec_id],
+            )?;
+        }
+        for check_id in restored_ids {
+            tx.execute(
+                "UPDATE checks SET stale = 0, recoverable = 0 WHERE id = ?1 AND spec_id = ?2 AND recoverable = 1",
                 params![check_id, spec_id],
             )?;
         }
 
         let checks = load_checks(&tx, spec_id, self.workspace.as_deref())?;
-        let active_acs = load_active_acs(&tx, spec_id)?;
-        let mut updated_acs = Vec::new();
-        for ac in &active_acs {
-            if let Some(check) = latest_trusted_result(&checks, &ac.id)
-                && check.stale
-                && ac.status != AcStatus::Stale
-            {
+        for ac in load_active_acs(&tx, spec_id)? {
+            let Some(latest) = latest_trusted_result(&checks, &ac.id) else {
+                continue;
+            };
+            let touched = stale_ids.contains(&latest.id) || restored_ids.contains(&latest.id);
+            let status = result_status(latest);
+            if touched && ac.status != AcStatus::Waived && ac.status != status {
                 tx.execute(
                     "UPDATE acceptance_criteria SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![AcStatus::Stale.as_str(), now_unix(), ac.id],
+                    params![status.as_str(), now_unix(), ac.id],
                 )?;
-                updated_acs.push(ac.id.clone());
             }
         }
         tx.commit()?;
-        Ok(updated_acs)
+        Ok(())
     }
 
     pub fn record_decision(&mut self, decision: &Decision) -> Result<()> {
@@ -902,6 +911,16 @@ fn latest_trusted_result<'a>(checks: &'a [Check], ac_id: &str) -> Option<&'a Che
             && matches!(check.phase, CheckPhase::After | CheckPhase::Review)
             && check.executor.is_trusted()
     })
+}
+
+fn result_status(check: &Check) -> AcStatus {
+    if check.stale {
+        AcStatus::Stale
+    } else if check.passed {
+        AcStatus::Passing
+    } else {
+        AcStatus::Failing
+    }
 }
 
 fn load_checks(conn: &Connection, spec_id: &str, workspace: Option<&str>) -> Result<Vec<Check>> {

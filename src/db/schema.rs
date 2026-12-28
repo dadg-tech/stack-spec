@@ -26,6 +26,9 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 const SCHEMA_V3: &str = r#"
 ALTER TABLE specs ADD COLUMN base_sha TEXT;
 ALTER TABLE specs ADD COLUMN workspace TEXT;
+-- Set when a check went stale only because watched files changed, so the same
+-- content makes it valid again.
+ALTER TABLE checks ADD COLUMN recoverable INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE hook_shown (
     session_id TEXT NOT NULL,
     item_id TEXT NOT NULL,

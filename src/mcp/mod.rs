@@ -8,12 +8,15 @@ use crate::db::Store;
 use crate::error::Result;
 use crate::ir::{dead_end_line, decision_line, render_compact};
 use crate::model::{
-    AcceptanceCriterion, Constraint, DeadEnd, Decision, Spec, SpecStatus,
+    AcceptanceCriterion, CheckExecutor, CheckPhase, Constraint, DeadEnd, Decision, Spec, SpecStatus,
 };
 use crate::query;
 use crate::verify::approval::set_contract_entries;
+use crate::verify::{self, VerifyRequest};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Serve the MCP protocol over stdin/stdout until EOF.
 pub fn serve_stdio(store: &mut Store) -> Result<()> {
@@ -202,6 +205,9 @@ fn handle_tools_call(
         "spec_record_dead_end" => tool_spec_record_dead_end(store, &args),
         "spec_trace" => tool_spec_trace(store, &args),
         "spec_why" => tool_spec_why(store, &args),
+        "spec_verify" => tool_spec_verify(store, &args),
+        "spec_audit" => tool_spec_audit(store, &args),
+        "spec_close" => tool_spec_close(store, &args),
         other => {
             return Err((-32602, format!("unknown tool: {other}")));
         }
@@ -443,6 +449,68 @@ fn tool_spec_why(
     Ok(projection.rendered)
 }
 
+fn workspace_of(store: &Store) -> PathBuf {
+    store.workspace().unwrap_or(Path::new(".")).to_path_buf()
+}
+
+/// Runs only approved contracts. Accepting any command would let an agent run
+/// a shell through this server and skip its client's permission prompts.
+fn tool_spec_verify(
+    store: &mut Store,
+    args: &Map<String, Value>,
+) -> std::result::Result<String, ToolError> {
+    let phase = match opt_str(args, "phase")? {
+        Some(phase) => phase
+            .parse::<CheckPhase>()
+            .map_err(|err| ToolError::Params(format!("invalid params: {err}")))?,
+        None => CheckPhase::After,
+    };
+    let request = VerifyRequest {
+        spec_id: param_str(args, "spec_id")?,
+        ac_ref: Some(param_str(args, "ac")?),
+        phase,
+        command: None,
+        watched_paths: Vec::new(),
+        executor: Some(CheckExecutor::Harness),
+        timeout: Duration::from_secs(verify::DEFAULT_TIMEOUT_SECS),
+    };
+    let workspace = workspace_of(store);
+    let outcome = verify::verify(store, &workspace, &request)?;
+    let mut text = verify::render_verify_text(&outcome);
+    if !outcome.check.passed {
+        for (name, excerpt) in [
+            ("stdout", &outcome.check.stdout_excerpt),
+            ("stderr", &outcome.check.stderr_excerpt),
+        ] {
+            if !excerpt.trim().is_empty() {
+                text.push_str(&format!("\n--- {name}\n{}", excerpt.trim_end()));
+            }
+        }
+    }
+    Ok(text)
+}
+
+fn tool_spec_audit(
+    store: &mut Store,
+    args: &Map<String, Value>,
+) -> std::result::Result<String, ToolError> {
+    let spec_id = param_str(args, "spec_id")?;
+    let workspace = workspace_of(store);
+    let card = verify::audit(store, &spec_id, &workspace, None)?;
+    Ok(format!("verdict: {}\n{}", card.verdict.as_str(), card.rendered))
+}
+
+fn tool_spec_close(
+    store: &mut Store,
+    args: &Map<String, Value>,
+) -> std::result::Result<String, ToolError> {
+    let spec_id = param_str(args, "spec_id")?;
+    let summary = param_str(args, "summary")?;
+    let workspace = workspace_of(store);
+    let result = verify::close(store, &spec_id, &workspace, &summary, None, false)?;
+    Ok(verify::render_close_text(&result))
+}
+
 fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -554,6 +622,44 @@ fn tool_definitions() -> Vec<Value> {
                     "limit": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "spec_verify",
+            "description": "Run a criterion's approved command and record the result as evidence. Fails if a person has not approved the spec.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec_id": { "type": "string" },
+                    "ac": { "type": "string", "description": "Criterion code, such as AC-1" },
+                    "phase": {
+                        "type": "string",
+                        "enum": ["baseline", "after", "review"],
+                        "description": "Use baseline before editing and after (the default) once done"
+                    }
+                },
+                "required": ["spec_id", "ac"]
+            }
+        }),
+        json!({
+            "name": "spec_audit",
+            "description": "Check a spec's evidence and changed files. Returns the verdict and every exception.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "spec_id": { "type": "string" } },
+                "required": ["spec_id"]
+            }
+        }),
+        json!({
+            "name": "spec_close",
+            "description": "Close a spec. Refused while its audit fails.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec_id": { "type": "string" },
+                    "summary": { "type": "string" }
+                },
+                "required": ["spec_id", "summary"]
             }
         }),
     ]
@@ -693,7 +799,10 @@ mod tests {
                 "spec_record_decision",
                 "spec_record_dead_end",
                 "spec_trace",
-                "spec_why"
+                "spec_why",
+                "spec_verify",
+                "spec_audit",
+                "spec_close"
             ]
         );
         for tool in tools {

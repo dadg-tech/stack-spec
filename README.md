@@ -24,18 +24,20 @@ stack-spec --workspace . init \
   --allow "src/**" --modify "src/**" --forbid "secrets/**" \
   --kb "kb://arch/spec" --symbol "Store::open" \
   --guard "unwanted:Never hard-delete history" \
+  --guard "ubiquitous@src/db/**:Go through Store" \
   --ac "AC-1:Core check passes" \
   --ac-cmd "AC-1:cargo test" \
   --ac-watch "AC-1:src" --ac-watch "AC-1:Cargo.toml"
 
 stack-spec approve "$spec_id"        # run by a person in a terminal
 
+stack-spec list                      # what is open and what awaits approval
 stack-spec guardrails src/lib.rs
 stack-spec verify --spec "$spec_id" --ac AC-1 --phase baseline
 stack-spec dead-end --spec "$spec_id" --hypothesis "SQL LIKE" --signal "Slow scan" --constraint "Use FTS5" --glob "src/**"
 stack-spec decide --spec "$spec_id" --title "Use FTS5" --rationale "Fast ranking" --reject "SQL LIKE" --kb "kb://sqlite"
 stack-spec verify --spec "$spec_id" --ac AC-1 --phase after
-stack-spec audit "$spec_id"          # add --json for structured verdict/metrics
+stack-spec audit "$spec_id"          # exits 2 on FAIL; add --json for structured output
 stack-spec render "$spec_id" --html --out /tmp/stack-spec-report.html
 stack-spec close "$spec_id" --summary "MVP verified"
 stack-spec promote "$spec_id"        # Markdown for local-kb
@@ -49,6 +51,8 @@ Global flags: `--workspace <dir>`, `--db <path>`, `--json`.
 
 ## Trust model
 
+The first approval records the checked-out commit. Audits check every change since then for scope, committed or not. After rebasing onto a newer base, pass `--base <branch>` so upstream commits aren't counted; the audit notes that the base was overridden.
+
 Approval needs an interactive terminal and a typed confirmation, and is not available over MCP. `approve` also accepts `--ac-cmd` and `--ac-watch` to fill in or replace a criterion's contract; replacing one makes its earlier evidence stale.
 
 `audit` warns when a criterion was never seen failing, because its check may not exercise the change. Run `--phase baseline` before editing to avoid that.
@@ -59,7 +63,7 @@ Databases from before approval existed are migrated in place. Their checks becom
 
 ## MCP server
 
-`stack-spec mcp` serves newline-delimited JSON-RPC 2.0 over stdio with six tools:
+`stack-spec mcp` serves newline-delimited JSON-RPC 2.0 over stdio with nine tools:
 
 - `spec_init`
 - `spec_guardrails`
@@ -67,6 +71,36 @@ Databases from before approval existed are migrated in place. Their checks becom
 - `spec_record_dead_end`
 - `spec_trace`
 - `spec_why`
+- `spec_verify`
+- `spec_audit`
+- `spec_close`
+
+`spec_verify` only runs approved commands, so an agent can't use it as a shell. `spec_close` has no way to force.
+
+## Claude Code hook
+
+`stack-spec hook` shows an agent the dead ends and guards recorded for a file, once per session. Add it to `~/.claude/settings.json` or a project's `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Read|Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "stack-spec --workspace \"$CLAUDE_PROJECT_DIR\" hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Keep `Read` in the matcher. Claude Code delivers hook context together with the tool's result, so on `Edit` alone it would arrive after the change. The hook never blocks a tool, and stays silent in repositories without a `stack-spec` database.
 
 ## Agent skill
 
