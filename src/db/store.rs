@@ -19,7 +19,7 @@ const FTS_AC: &str = "acceptance_criterion";
 const FTS_DECISION: &str = "decision";
 const FTS_DEAD_END: &str = "dead_end";
 
-const SPEC_COLUMNS: &str = "id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at, approved_at, approved_digest";
+const SPEC_COLUMNS: &str = "id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at, approved_at, approved_digest, base_sha";
 const CONSTRAINT_COLUMNS: &str = "id, spec_id, kind, statement, scope_globs, priority, t_valid, t_invalid, created_at";
 const AC_COLUMNS: &str = "id, spec_id, code, description, verification_cmd, status, t_valid, t_invalid, created_at, updated_at, watched_paths";
 const CHECK_COLUMNS: &str = "id, spec_id, ac_id, phase, command, exit_code, passed, duration_ms, input_digest, watched_paths, executor, stale, stdout_excerpt, stderr_excerpt, timestamp, workspace";
@@ -247,12 +247,14 @@ impl Store {
 
     /// Store an approved contract: each criterion's command and watched paths
     /// plus the digest covering them. Evidence gathered under a different
-    /// command or watch set becomes stale in every checkout.
+    /// command or watch set becomes stale in every checkout. The base commit
+    /// is only set once: approving again must not hide earlier commits.
     pub(crate) fn approve_contract(
         &mut self,
         spec_id: &str,
         acs: &[AcceptanceCriterion],
         digest: &str,
+        base_sha: Option<&str>,
     ) -> Result<()> {
         let tx = self
             .conn
@@ -283,8 +285,8 @@ impl Store {
             index_ac(&tx, ac)?;
         }
         let changed = tx.execute(
-            "UPDATE specs SET approved_at = ?1, approved_digest = ?2, updated_at = ?1 WHERE id = ?3",
-            params![now, digest, spec_id],
+            "UPDATE specs SET approved_at = ?1, approved_digest = ?2, updated_at = ?1, base_sha = COALESCE(base_sha, ?4) WHERE id = ?3",
+            params![now, digest, spec_id, base_sha],
         )?;
         if changed == 0 {
             return Err(SpecError::NotFound(format!("spec {spec_id}")));
@@ -1211,6 +1213,7 @@ fn row_to_spec(row: &Row<'_>) -> Result<Spec> {
         updated_at: row.get(10)?,
         approved_at: row.get(11)?,
         approved_digest: row.get(12)?,
+        base_sha: row.get(13)?,
     })
 }
 

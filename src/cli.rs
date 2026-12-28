@@ -20,6 +20,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 #[derive(Debug, Parser)]
 #[command(name = "stack-spec", version, about)]
@@ -115,6 +116,9 @@ pub struct VerifyArgs {
     pub ac: Option<String>,
     #[arg(long = "phase", default_value = "after")]
     pub phase: String,
+    /// Seconds before the command is killed and recorded as failed
+    #[arg(long, default_value_t = verify::DEFAULT_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..))]
+    pub timeout: u64,
     /// Who ran the check. By default, runs of the approved contract count as
     /// `harness` and everything else as `agent_reported`
     #[arg(long = "executor")]
@@ -323,10 +327,16 @@ impl Cli {
                     &self.workspace,
                     args.base.as_deref(),
                 )?;
-                if self.json {
-                    Ok(serde_json::to_string_pretty(&card)?)
+                let failed = card.verdict == verify::AuditVerdict::Fail;
+                let output = if self.json {
+                    serde_json::to_string_pretty(&card)?
                 } else {
-                    Ok(card.rendered)
+                    card.rendered
+                };
+                if failed {
+                    Err(SpecError::AuditFailed(output))
+                } else {
+                    Ok(output)
                 }
             }
             Command::Close(args) => {
@@ -401,7 +411,7 @@ impl Cli {
             return Err(SpecError::InvalidInput("not approved".to_string()));
         }
 
-        approve(store, &spec, &acs)?;
+        approve(store, &spec, &acs, &self.workspace)?;
         let spec = store.get_spec(&spec.id)?;
         if self.json {
             Ok(serde_json::to_string_pretty(&spec)?)
@@ -424,6 +434,7 @@ impl Cli {
             command: args.cmd.clone(),
             watched_paths: args.watch.clone(),
             executor,
+            timeout: Duration::from_secs(args.timeout),
         };
         let outcome = verify::verify(store, &self.workspace, &request)?;
         if self.json {
@@ -902,7 +913,7 @@ mod tests {
             let mut store = Store::open(&db).unwrap();
             let spec = store.get_spec("spec-v").unwrap();
             let acs = store.list_active_acs("spec-v").unwrap();
-            approve(&mut store, &spec, &acs).unwrap();
+            approve(&mut store, &spec, &acs, workspace).unwrap();
         }
 
         let baseline = parse(&[

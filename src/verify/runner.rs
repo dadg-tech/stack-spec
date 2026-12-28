@@ -6,13 +6,14 @@ use crate::model::{
     AcStatus, AcceptanceCriterion, Check, CheckExecutor, CheckPhase, now_unix,
 };
 use crate::verify::approval::is_approved;
+use crate::verify::process::run_command;
 use crate::verify::digest::{compute_input_digest, normalize_watched_paths};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::process::Command;
-use std::time::Instant;
+use std::time::Duration;
 
-const MAX_EXCERPT_BYTES: usize = 2048;
+/// Long enough for a cold build plus tests.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerifyRequest {
@@ -26,6 +27,8 @@ pub struct VerifyRequest {
     /// Defaults to `harness` for a run of the approved contract and to
     /// `agent_reported` for anything else.
     pub executor: Option<CheckExecutor>,
+    /// The command is killed and recorded as failed after this long.
+    pub timeout: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,18 +62,6 @@ pub struct VerifyOutcome {
     pub regression: RegressionDelta,
 }
 
-fn truncate_excerpt(bytes: &[u8], max_bytes: usize) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    if text.len() <= max_bytes {
-        return text.into_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
-}
-
 fn resolve_ac(
     store: &Store,
     spec_id: &str,
@@ -89,28 +80,6 @@ fn resolve_ac(
                 "acceptance criterion {reference} in spec {spec_id}"
             ))
         })
-}
-
-fn run_command(command: &str, workspace: &Path) -> Result<(i32, i64, String, String)> {
-    let start = Instant::now();
-    let output = if cfg!(windows) {
-        Command::new("cmd")
-            .arg("/C")
-            .arg(command)
-            .current_dir(workspace)
-            .output()?
-    } else {
-        Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .current_dir(workspace)
-            .output()?
-    };
-    let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
-    let exit_code = output.status.code().unwrap_or(-1);
-    let stdout = truncate_excerpt(&output.stdout, MAX_EXCERPT_BYTES);
-    let stderr = truncate_excerpt(&output.stderr, MAX_EXCERPT_BYTES);
-    Ok((exit_code, duration_ms, stdout, stderr))
 }
 
 fn same_watch_set(a: &Check, b: &Check) -> bool {
@@ -196,8 +165,7 @@ pub fn verify(
     };
 
     let input_digest = compute_input_digest(workspace, &watched_paths)?;
-    let (exit_code, duration_ms, stdout_excerpt, stderr_excerpt) =
-        run_command(&command, workspace)?;
+    let run = run_command(&command, workspace, request.timeout)?;
     let stale = if watched_paths.is_empty() {
         false
     } else {
@@ -208,16 +176,16 @@ pub fn verify(
         &request.spec_id,
         request.phase,
         &command,
-        exit_code,
-        exit_code == 0,
-        duration_ms,
+        run.exit_code,
+        run.exit_code == 0,
+        run.duration_ms,
         input_digest,
     );
     check.ac_id = ac.as_ref().map(|criterion| criterion.id.clone());
     check.watched_paths = watched_paths;
     check.executor = executor;
-    check.stdout_excerpt = stdout_excerpt;
-    check.stderr_excerpt = stderr_excerpt;
+    check.stdout_excerpt = run.stdout_excerpt;
+    check.stderr_excerpt = run.stderr_excerpt;
     check.stale = stale;
     check.timestamp = now_unix();
 
@@ -277,6 +245,7 @@ mod tests {
             command: Some(cmd.to_string()),
             watched_paths: vec!["flag.txt".to_string()],
             executor: None,
+            timeout: Duration::from_secs(60),
         }
     }
 
@@ -288,7 +257,7 @@ mod tests {
             ac.verification_cmd = Some(cmd.to_string());
             ac.watched_paths = vec!["flag.txt".to_string()];
         }
-        approve(store, &spec, &acs).unwrap();
+        approve(store, &spec, &acs, Path::new(".")).unwrap();
     }
 
     #[test]

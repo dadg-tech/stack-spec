@@ -128,7 +128,7 @@ pub fn audit(
 
     let acs = store.list_active_acs(spec_id)?;
     let checks = store.list_checks(spec_id)?;
-    let git = inspect_git(workspace, &spec, base_ref)?;
+    let git = inspect_git(workspace, &spec, base_ref.or(spec.base_sha.as_deref()))?;
 
     let active_ids: Vec<&str> = acs.iter().map(|ac| ac.id.as_str()).collect();
 
@@ -138,6 +138,20 @@ pub fn audit(
     let mut out_of_scope: Vec<AuditException> = Vec::new();
 
     let mut warnings: Vec<String> = Vec::new();
+    if git.available && git.head_sha.is_some() {
+        match (&spec.base_sha, base_ref) {
+            (None, None) => warnings.push(
+                "no base commit recorded, so committed changes were not checked for scope; pass --base"
+                    .to_string(),
+            ),
+            (Some(recorded), Some(_)) if git.base_sha.as_ref() != Some(recorded) => {
+                warnings.push(format!(
+                    "scope checked against an overridden base; approval recorded {recorded}"
+                ));
+            }
+            _ => {}
+        }
+    }
     let unapproved = if is_approved(&spec, &acs)? {
         None
     } else {
@@ -493,7 +507,7 @@ mod tests {
         let spec = store.get_spec(spec_id).unwrap();
         let acs = store.list_active_acs(spec_id).unwrap();
         let digest = contract_digest(&spec, &acs).unwrap();
-        store.approve_contract(spec_id, &acs, &digest).unwrap();
+        store.approve_contract(spec_id, &acs, &digest, None).unwrap();
     }
 
     #[allow(clippy::too_many_arguments)]

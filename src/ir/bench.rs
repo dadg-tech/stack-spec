@@ -42,6 +42,7 @@ fn sample_spec() -> Spec {
         updated_at: 1_700_000_000,
         approved_at: None,
         approved_digest: None,
+        base_sha: None,
     }
 }
 
