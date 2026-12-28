@@ -11,6 +11,7 @@ use crate::model::{
     AcceptanceCriterion, Constraint, ConstraintKind, DeadEnd, Decision, Spec, SpecStatus,
 };
 use crate::query;
+use crate::verify::approval::set_contract_entries;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
 
@@ -348,6 +349,12 @@ fn tool_spec_init(
             None,
         ));
     }
+    set_contract_entries(
+        &mut acceptance,
+        &str_array(args, "ac_cmds")?,
+        &str_array(args, "ac_watches")?,
+    )
+    .map_err(|err| ToolError::Params(format!("invalid params: {err}")))?;
 
     store.create_spec_with_children(&spec, &constraints, &acceptance)?;
     let constraints = store.list_active_constraints(&spec.id)?;
@@ -468,6 +475,16 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Acceptance criteria in CODE:DESCRIPTION format"
+                    },
+                    "ac_cmds": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Verification commands in CODE:COMMAND format. A person must approve them with `stack-spec approve` before results count as proof"
+                    },
+                    "ac_watches": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Files or directories in CODE:PATH format whose changes make the proof stale"
                     }
                 },
                 "required": ["title", "goal"]

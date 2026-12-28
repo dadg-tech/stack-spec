@@ -3,6 +3,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 /// Resolve the base state directory using the process environment.
 pub fn state_dir() -> Result<PathBuf> {
@@ -43,6 +44,11 @@ fn non_empty(value: Option<OsString>) -> Option<OsString> {
 }
 
 /// Resolve the SQLite database path for a workspace.
+///
+/// Inside a Git repository the path depends on the repository's common
+/// directory plus the workspace's position in the tree, so all worktrees share
+/// one database while separate subprojects keep their own. Elsewhere it
+/// depends on the workspace path.
 pub fn workspace_db_path(workspace: &Path) -> Result<PathBuf> {
     let state = state_dir()?;
     workspace_db_path_with_state_dir(workspace, &state)
@@ -53,22 +59,62 @@ pub(crate) fn workspace_db_path_with_state_dir(
     state_dir: &Path,
 ) -> Result<PathBuf> {
     let canonical = canonicalize_workspace(workspace);
-    let canonical_str = canonical.to_str().ok_or_else(|| {
-        SpecError::InvalidInput(format!(
-            "workspace path is not valid UTF-8: {}",
-            canonical.display()
-        ))
-    })?;
+    let (key, named_after) = match git_identity(&canonical) {
+        Some((common_dir, prefix)) => {
+            let key = format!("git\0{}\0{prefix}", utf8(&common_dir)?);
+            let repo = match common_dir.file_name() {
+                Some(name) if name == ".git" => common_dir.parent().map(Path::to_path_buf),
+                _ => None,
+            };
+            (key, repo.unwrap_or(common_dir))
+        }
+        None => (utf8(&canonical)?.to_string(), canonical),
+    };
 
-    let digest = blake3::hash(canonical_str.as_bytes());
+    let digest = blake3::hash(key.as_bytes());
     let short: String = digest.to_hex().chars().take(16).collect();
-    let dirname = canonical
+    let dirname = named_after
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("workspace");
     let sanitized = sanitize_component(dirname);
 
     Ok(state_dir.join(format!("{sanitized}-{short}.sqlite")))
+}
+
+fn utf8(path: &Path) -> Result<&str> {
+    path.to_str().ok_or_else(|| {
+        SpecError::InvalidInput(format!(
+            "workspace path is not valid UTF-8: {}",
+            path.display()
+        ))
+    })
+}
+
+/// Canonical workspace path used to tell checkouts of one repository apart.
+pub(crate) fn canonical_workspace_str(workspace: &Path) -> Result<String> {
+    Ok(utf8(&canonicalize_workspace(workspace))?.to_string())
+}
+
+/// The repository's common directory and the workspace's path within the tree,
+/// or `None` outside a work tree or without Git.
+fn git_identity(workspace: &Path) -> Option<(PathBuf, String)> {
+    let output = Command::new("git")
+        .current_dir(workspace)
+        // Git hooks export these, and they would override the workspace.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_PREFIX")
+        .args(["rev-parse", "--git-common-dir", "--show-prefix"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let mut lines = text.lines();
+    // The common directory may be relative to the workspace.
+    let common_dir = fs::canonicalize(workspace.join(lines.next()?)).ok()?;
+    Some((common_dir, lines.next().unwrap_or_default().to_string()))
 }
 
 fn canonicalize_workspace(workspace: &Path) -> PathBuf {
@@ -156,6 +202,33 @@ mod tests {
         let short: String = digest.to_hex().chars().take(16).collect();
         let expected = format!("my_project-{short}.sqlite");
         assert_eq!(p1.file_name().unwrap().to_str().unwrap(), expected);
+    }
+
+    #[test]
+    fn worktrees_share_a_database_but_subprojects_do_not() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("Repo");
+        let worktree = dir.path().join("elsewhere").join("task-1");
+        let state = dir.path().join("state");
+        fs::create_dir_all(repo.join("pkg")).unwrap();
+        fs::write(repo.join("pkg").join("a"), b"a").unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&[
+            "-c", "user.name=t", "-c", "user.email=t@example.com",
+            "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init",
+        ]);
+        git(&["worktree", "add", "-q", worktree.to_str().unwrap()]);
+
+        let db = |path: &Path| workspace_db_path_with_state_dir(path, &state).unwrap();
+        assert_eq!(db(&repo), db(&worktree));
+        assert!(db(&repo).file_name().unwrap().to_str().unwrap().starts_with("repo-"));
+        assert_eq!(db(&repo.join("pkg")), db(&worktree.join("pkg")));
+        assert_ne!(db(&repo), db(&repo.join("pkg")));
     }
 
     #[test]

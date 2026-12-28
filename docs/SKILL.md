@@ -5,8 +5,8 @@ description: Spec-driven verification.
 
 # stack-spec
 
-Auto-create a spec for non-trivial multi-file or open-ended optimization tasks; skip trivial one-file edits.
+Auto-create a spec for multi-file or open-ended tasks; skip trivial edits.
 
-Use CLI for `verify` and `audit`. Lifecycle: `init` -> `guardrails <paths>` -> `verify --phase baseline` -> `dead-end`, `decide` -> `verify --phase after` -> `audit` before handback -> `close`; `promote` exports Markdown for local-kb.
+CLI: `init` with `--ac`, `--ac-cmd`, `--ac-watch` -> user runs `approve` -> `guardrails <paths>` -> `verify --ac X --phase baseline` -> `dead-end`, `decide` -> `verify --ac X` -> `audit` -> `close`.
 
-Never trust self-reported passes; re-verify stale checks.
+Only approved commands count as proof. Never `--force`; re-verify stale checks.

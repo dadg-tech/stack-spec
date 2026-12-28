@@ -19,14 +19,14 @@ const FTS_AC: &str = "acceptance_criterion";
 const FTS_DECISION: &str = "decision";
 const FTS_DEAD_END: &str = "dead_end";
 
-const SPEC_COLUMNS: &str = "id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at";
+const SPEC_COLUMNS: &str = "id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at, approved_at, approved_digest";
 const CONSTRAINT_COLUMNS: &str = "id, spec_id, kind, statement, scope_globs, priority, t_valid, t_invalid, created_at";
-const AC_COLUMNS: &str = "id, spec_id, code, description, verification_cmd, status, t_valid, t_invalid, created_at, updated_at";
-const CHECK_COLUMNS: &str = "id, spec_id, ac_id, phase, command, exit_code, passed, duration_ms, input_digest, watched_paths, executor, stale, stdout_excerpt, stderr_excerpt, timestamp";
+const AC_COLUMNS: &str = "id, spec_id, code, description, verification_cmd, status, t_valid, t_invalid, created_at, updated_at, watched_paths";
+const CHECK_COLUMNS: &str = "id, spec_id, ac_id, phase, command, exit_code, passed, duration_ms, input_digest, watched_paths, executor, stale, stdout_excerpt, stderr_excerpt, timestamp, workspace";
 const DECISION_COLUMNS: &str = "id, spec_id, title, rationale, alternatives_rejected, kb_refs, symbol_refs, t_valid, t_invalid, created_at";
 const DEAD_END_COLUMNS: &str = "id, spec_id, hypothesis, failure_signal, constraint_discovered, scope_globs, evidence_check_id, t_valid, t_invalid, created_at";
 const EDGE_COLUMNS: &str = "id, spec_id, from_id, to_id, kind, created_at";
-const COMPLETION_COLUMNS: &str = "id, spec_id, summary, base_sha, head_sha, pass_rate, ac_coverage_pct, scope_adherence_pct, created_at";
+const COMPLETION_COLUMNS: &str = "id, spec_id, summary, base_sha, head_sha, pass_rate, ac_coverage_pct, scope_adherence_pct, created_at, forced";
 
 /// An edge discovered by bounded recursive traversal, tagged with its minimum
 /// hop depth from the seed set.
@@ -38,6 +38,10 @@ pub struct TraversedEdge {
 
 pub struct Store {
     conn: Connection,
+    /// Checkout this store records and reads evidence for. The database is
+    /// shared by every worktree of a repository, but a check only says
+    /// something about the files it ran against. `None` applies no filter.
+    workspace: Option<String>,
 }
 
 impl Store {
@@ -45,7 +49,10 @@ impl Store {
         let mut conn = Connection::open(path)?;
         configure_connection(&conn, true)?;
         schema::migrate(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            workspace: None,
+        })
     }
 
     pub fn open_workspace(workspace: &Path) -> Result<Self> {
@@ -53,14 +60,23 @@ impl Store {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        Self::open(&path)
+        Self::open(&path)?.with_workspace(workspace)
+    }
+
+    /// Limit recorded and listed checks to one checkout.
+    pub fn with_workspace(mut self, workspace: &Path) -> Result<Self> {
+        self.workspace = Some(paths::canonical_workspace_str(workspace)?);
+        Ok(self)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let mut conn = Connection::open_in_memory()?;
         configure_connection(&conn, false)?;
         schema::migrate(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            workspace: None,
+        })
     }
 
     pub fn create_spec(&mut self, spec: &Spec) -> Result<()> {
@@ -202,16 +218,90 @@ impl Store {
     }
 
     pub fn list_active_acs(&self, spec_id: &str) -> Result<Vec<AcceptanceCriterion>> {
-        load_active_acs(&self.conn, spec_id)
+        let mut acs = load_active_acs(&self.conn, spec_id)?;
+        self.apply_workspace_status(spec_id, &mut acs)?;
+        Ok(acs)
+    }
+
+    /// The stored status reflects whichever checkout wrote last, so derive it
+    /// from this checkout's evidence instead.
+    fn apply_workspace_status(
+        &self,
+        spec_id: &str,
+        acs: &mut [AcceptanceCriterion],
+    ) -> Result<()> {
+        if self.workspace.is_none() {
+            return Ok(());
+        }
+        let checks = self.list_checks(spec_id)?;
+        for ac in acs.iter_mut().filter(|ac| ac.status != AcStatus::Waived) {
+            ac.status = match latest_trusted_result(&checks, &ac.id) {
+                None => AcStatus::Pending,
+                Some(check) if check.stale => AcStatus::Stale,
+                Some(check) if check.passed => AcStatus::Passing,
+                Some(_) => AcStatus::Failing,
+            };
+        }
+        Ok(())
+    }
+
+    /// Store an approved contract: each criterion's command and watched paths
+    /// plus the digest covering them. Evidence gathered under a different
+    /// command or watch set becomes stale in every checkout.
+    pub(crate) fn approve_contract(
+        &mut self,
+        spec_id: &str,
+        acs: &[AcceptanceCriterion],
+        digest: &str,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_unix();
+        let current = load_active_acs(&tx, spec_id)?;
+        for ac in acs {
+            let stored = current
+                .iter()
+                .find(|item| item.id == ac.id)
+                .ok_or_else(|| SpecError::NotFound(format!("acceptance criterion {}", ac.id)))?;
+            if stored.verification_cmd == ac.verification_cmd
+                && stored.watched_paths == ac.watched_paths
+            {
+                continue;
+            }
+            tx.execute(
+                "UPDATE acceptance_criteria SET verification_cmd = ?1, watched_paths = ?2, status = ?3, updated_at = ?4 WHERE id = ?5",
+                params![
+                    ac.verification_cmd,
+                    encode_strings(&ac.watched_paths)?,
+                    AcStatus::Pending.as_str(),
+                    now,
+                    ac.id
+                ],
+            )?;
+            tx.execute("UPDATE checks SET stale = 1 WHERE ac_id = ?1", [&ac.id])?;
+            index_ac(&tx, ac)?;
+        }
+        let changed = tx.execute(
+            "UPDATE specs SET approved_at = ?1, approved_digest = ?2, updated_at = ?1 WHERE id = ?3",
+            params![now, digest, spec_id],
+        )?;
+        if changed == 0 {
+            return Err(SpecError::NotFound(format!("spec {spec_id}")));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_all_acs(&self, spec_id: &str) -> Result<Vec<AcceptanceCriterion>> {
-        self.query_acs(
+        let mut acs = self.query_acs(
             &format!(
                 "SELECT {AC_COLUMNS} FROM acceptance_criteria WHERE spec_id = ?1 ORDER BY code ASC, id ASC"
             ),
             spec_id,
-        )
+        )?;
+        self.apply_workspace_status(spec_id, &mut acs)?;
+        Ok(acs)
     }
 
     pub fn update_ac_status(&mut self, id: &str, status: AcStatus) -> Result<()> {
@@ -244,7 +334,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert_check(&tx, check)?;
+        insert_check(&tx, check, self.workspace.as_deref())?;
         if let Some((ac_id, status)) = ac_status {
             let changed = tx.execute(
                 "UPDATE acceptance_criteria SET status = ?1, updated_at = ?2 WHERE id = ?3",
@@ -261,7 +351,7 @@ impl Store {
     }
 
     pub fn list_checks(&self, spec_id: &str) -> Result<Vec<Check>> {
-        load_checks(&self.conn, spec_id)
+        load_checks(&self.conn, spec_id, self.workspace.as_deref())
     }
 
     pub fn mark_check_stale(&mut self, id: &str) -> Result<()> {
@@ -303,16 +393,11 @@ impl Store {
             )?;
         }
 
-        let checks = load_checks(&tx, spec_id)?;
+        let checks = load_checks(&tx, spec_id, self.workspace.as_deref())?;
         let active_acs = load_active_acs(&tx, spec_id)?;
         let mut updated_acs = Vec::new();
         for ac in &active_acs {
-            let latest = checks.iter().rev().find(|check| {
-                check.ac_id.as_deref() == Some(ac.id.as_str())
-                    && matches!(check.phase, CheckPhase::After | CheckPhase::Review)
-                    && check.executor.is_trusted()
-            });
-            if let Some(check) = latest
+            if let Some(check) = latest_trusted_result(&checks, &ac.id)
                 && check.stale
                 && ac.status != AcStatus::Stale
             {
@@ -614,7 +699,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO completions (id, spec_id, summary, base_sha, head_sha, pass_rate, ac_coverage_pct, scope_adherence_pct, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO completions (id, spec_id, summary, base_sha, head_sha, pass_rate, ac_coverage_pct, scope_adherence_pct, created_at, forced) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 completion.id,
                 completion.spec_id,
@@ -625,6 +710,7 @@ impl Store {
                 completion.ac_coverage_pct,
                 completion.scope_adherence_pct,
                 completion.created_at,
+                completion.forced,
             ],
         )?;
         tx.commit()?;
@@ -656,7 +742,7 @@ impl Store {
             )));
         }
         tx.execute(
-            "INSERT INTO completions (id, spec_id, summary, base_sha, head_sha, pass_rate, ac_coverage_pct, scope_adherence_pct, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO completions (id, spec_id, summary, base_sha, head_sha, pass_rate, ac_coverage_pct, scope_adherence_pct, created_at, forced) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 completion.id,
                 completion.spec_id,
@@ -667,6 +753,7 @@ impl Store {
                 completion.ac_coverage_pct,
                 completion.scope_adherence_pct,
                 completion.created_at,
+                completion.forced,
             ],
         )?;
         let changed = tx.execute(
@@ -772,11 +859,21 @@ impl Store {
     }
 }
 
-fn load_checks(conn: &Connection, spec_id: &str) -> Result<Vec<Check>> {
+/// Latest trusted After/Review check for a criterion; `checks` must be in
+/// chronological order.
+fn latest_trusted_result<'a>(checks: &'a [Check], ac_id: &str) -> Option<&'a Check> {
+    checks.iter().rev().find(|check| {
+        check.ac_id.as_deref() == Some(ac_id)
+            && matches!(check.phase, CheckPhase::After | CheckPhase::Review)
+            && check.executor.is_trusted()
+    })
+}
+
+fn load_checks(conn: &Connection, spec_id: &str, workspace: Option<&str>) -> Result<Vec<Check>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {CHECK_COLUMNS} FROM checks WHERE spec_id = ?1 ORDER BY timestamp ASC, rowid ASC"
+        "SELECT {CHECK_COLUMNS} FROM checks WHERE spec_id = ?1 AND (?2 IS NULL OR workspace IS NULL OR workspace = ?2) ORDER BY timestamp ASC, rowid ASC"
     ))?;
-    let mut rows = stmt.query([spec_id])?;
+    let mut rows = stmt.query(params![spec_id, workspace])?;
     let mut checks = Vec::new();
     while let Some(row) = rows.next()? {
         checks.push(row_to_check(row)?);
@@ -912,7 +1009,7 @@ fn insert_constraint(tx: &Transaction<'_>, constraint: &Constraint) -> Result<()
 
 fn insert_ac(tx: &Transaction<'_>, ac: &AcceptanceCriterion) -> Result<()> {
     tx.execute(
-        "INSERT INTO acceptance_criteria (id, spec_id, code, description, verification_cmd, status, t_valid, t_invalid, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO acceptance_criteria (id, spec_id, code, description, verification_cmd, status, t_valid, t_invalid, created_at, updated_at, watched_paths) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             ac.id,
             ac.spec_id,
@@ -924,22 +1021,27 @@ fn insert_ac(tx: &Transaction<'_>, ac: &AcceptanceCriterion) -> Result<()> {
             ac.t_invalid,
             ac.created_at,
             ac.updated_at,
+            encode_strings(&ac.watched_paths)?,
         ],
     )?;
     if ac.t_invalid.is_none() {
-        let mut body = ac.description.clone();
-        if let Some(cmd) = &ac.verification_cmd {
-            body.push('\n');
-            body.push_str(cmd);
-        }
-        replace_fts(tx, FTS_AC, &ac.id, &ac.spec_id, &ac.code, &body)?;
+        index_ac(tx, ac)?;
     }
     Ok(())
 }
 
-fn insert_check(tx: &Transaction<'_>, check: &Check) -> Result<()> {
+fn index_ac(tx: &Transaction<'_>, ac: &AcceptanceCriterion) -> Result<()> {
+    let mut body = ac.description.clone();
+    if let Some(cmd) = &ac.verification_cmd {
+        body.push('\n');
+        body.push_str(cmd);
+    }
+    replace_fts(tx, FTS_AC, &ac.id, &ac.spec_id, &ac.code, &body)
+}
+
+fn insert_check(tx: &Transaction<'_>, check: &Check, workspace: Option<&str>) -> Result<()> {
     tx.execute(
-        "INSERT INTO checks (id, spec_id, ac_id, phase, command, exit_code, passed, duration_ms, input_digest, watched_paths, executor, stale, stdout_excerpt, stderr_excerpt, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        "INSERT INTO checks (id, spec_id, ac_id, phase, command, exit_code, passed, duration_ms, input_digest, watched_paths, executor, stale, stdout_excerpt, stderr_excerpt, timestamp, workspace) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             check.id,
             check.spec_id,
@@ -956,6 +1058,7 @@ fn insert_check(tx: &Transaction<'_>, check: &Check) -> Result<()> {
             check.stdout_excerpt,
             check.stderr_excerpt,
             check.timestamp,
+            workspace.or(check.workspace.as_deref()),
         ],
     )?;
     Ok(())
@@ -1106,6 +1209,8 @@ fn row_to_spec(row: &Row<'_>) -> Result<Spec> {
         symbol_refs: decode_strings(&row.get::<_, String>(8)?)?,
         created_at: row.get(9)?,
         updated_at: row.get(10)?,
+        approved_at: row.get(11)?,
+        approved_digest: row.get(12)?,
     })
 }
 
@@ -1135,6 +1240,7 @@ fn row_to_ac(row: &Row<'_>) -> Result<AcceptanceCriterion> {
         t_invalid: row.get(7)?,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+        watched_paths: decode_strings(&row.get::<_, String>(10)?)?,
     })
 }
 
@@ -1155,6 +1261,7 @@ fn row_to_check(row: &Row<'_>) -> Result<Check> {
         stdout_excerpt: row.get(12)?,
         stderr_excerpt: row.get(13)?,
         timestamp: row.get(14)?,
+        workspace: row.get(15)?,
     })
 }
 
@@ -1210,6 +1317,7 @@ fn row_to_completion(row: &Row<'_>) -> Result<Completion> {
         ac_coverage_pct: row.get(6)?,
         scope_adherence_pct: row.get(7)?,
         created_at: row.get(8)?,
+        forced: row.get(9)?,
     })
 }
 
@@ -1284,7 +1392,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, schema::SCHEMA_VERSION);
     }
 
     #[test]
@@ -1299,7 +1407,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, schema::SCHEMA_VERSION);
     }
 
     #[test]

@@ -40,6 +40,8 @@ fn sample_spec() -> Spec {
         symbol_refs: vec!["Store::search_fts".to_string()],
         created_at: 1_700_000_000,
         updated_at: 1_700_000_000,
+        approved_at: None,
+        approved_digest: None,
     }
 }
 

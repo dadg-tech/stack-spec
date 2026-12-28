@@ -1,5 +1,6 @@
-//! Verification ledger: digests, runner, optional Git adapter, audit, close.
+//! Verification ledger: contract approval, digests, runner, optional Git adapter, audit, close.
 
+pub mod approval;
 pub mod audit;
 pub mod digest;
 pub mod git;

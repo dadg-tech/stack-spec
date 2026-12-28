@@ -5,6 +5,7 @@ use crate::error::{Result, SpecError};
 use crate::model::{
     AcStatus, AcceptanceCriterion, Check, CheckExecutor, CheckPhase, now_unix,
 };
+use crate::verify::approval::is_approved;
 use crate::verify::digest::{compute_input_digest, normalize_watched_paths};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -18,9 +19,13 @@ pub struct VerifyRequest {
     pub spec_id: String,
     pub ac_ref: Option<String>,
     pub phase: CheckPhase,
-    pub command: String,
+    /// Defaults to the acceptance criterion's command.
+    pub command: Option<String>,
+    /// Defaults to the acceptance criterion's watched paths when empty.
     pub watched_paths: Vec<String>,
-    pub executor: CheckExecutor,
+    /// Defaults to `harness` for a run of the approved contract and to
+    /// `agent_reported` for anything else.
+    pub executor: Option<CheckExecutor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,30 +158,64 @@ pub fn verify(
     request: &VerifyRequest,
 ) -> Result<VerifyOutcome> {
     // Validate the spec and AC reference before running anything.
-    let _spec = store.get_spec(&request.spec_id)?;
+    let spec = store.get_spec(&request.spec_id)?;
     let ac = resolve_ac(store, &request.spec_id, request.ac_ref.as_deref())?;
+    let command = request
+        .command
+        .clone()
+        .or_else(|| ac.as_ref().and_then(|ac| ac.verification_cmd.clone()))
+        .ok_or_else(|| {
+            SpecError::InvalidInput(
+                "no command to run: pass --cmd or an --ac that has one".to_string(),
+            )
+        })?;
+    let watched_paths = match &ac {
+        Some(ac) if request.watched_paths.is_empty() => ac.watched_paths.clone(),
+        _ => normalize_watched_paths(&request.watched_paths)?,
+    };
 
-    let input_digest = compute_input_digest(workspace, &request.watched_paths)?;
+    // Trust comes from running what a person approved, never from the caller.
+    let runs_contract = match &ac {
+        Some(ac) => {
+            ac.verification_cmd.as_ref() == Some(&command)
+                && ac.watched_paths == watched_paths
+                && is_approved(&spec, &store.list_active_acs(&request.spec_id)?)?
+        }
+        None => false,
+    };
+    let executor = match request.executor {
+        Some(executor) if executor.is_trusted() && !runs_contract => {
+            return Err(SpecError::InvalidInput(format!(
+                "executor {executor} needs an approved acceptance criterion run with its approved \
+                 command and watched paths; approve the spec or drop --executor"
+            )));
+        }
+        Some(executor) => executor,
+        None if runs_contract => CheckExecutor::Harness,
+        None => CheckExecutor::AgentReported,
+    };
+
+    let input_digest = compute_input_digest(workspace, &watched_paths)?;
     let (exit_code, duration_ms, stdout_excerpt, stderr_excerpt) =
-        run_command(&request.command, workspace)?;
-    let stale = if request.watched_paths.is_empty() {
+        run_command(&command, workspace)?;
+    let stale = if watched_paths.is_empty() {
         false
     } else {
-        compute_input_digest(workspace, &request.watched_paths)? != input_digest
+        compute_input_digest(workspace, &watched_paths)? != input_digest
     };
 
     let mut check = Check::new(
         &request.spec_id,
         request.phase,
-        &request.command,
+        &command,
         exit_code,
         exit_code == 0,
         duration_ms,
         input_digest,
     );
     check.ac_id = ac.as_ref().map(|criterion| criterion.id.clone());
-    check.watched_paths = request.watched_paths.clone();
-    check.executor = request.executor;
+    check.watched_paths = watched_paths;
+    check.executor = executor;
     check.stdout_excerpt = stdout_excerpt;
     check.stderr_excerpt = stderr_excerpt;
     check.stale = stale;
@@ -188,7 +227,7 @@ pub fn verify(
     let mut ac_status = None;
     if let Some(criterion) = &ac
         && matches!(request.phase, CheckPhase::After | CheckPhase::Review)
-        && request.executor.is_trusted()
+        && executor.is_trusted()
     {
         let status = if stale {
             AcStatus::Stale
@@ -227,6 +266,7 @@ pub fn verify(
 mod tests {
     use super::*;
     use crate::model::{AcStatus, AcceptanceCriterion, CheckPhase, Spec};
+    use crate::verify::approval::approve;
     use tempfile::tempdir;
 
     fn request(spec_id: &str, ac_ref: Option<&str>, phase: CheckPhase, cmd: &str) -> VerifyRequest {
@@ -234,10 +274,66 @@ mod tests {
             spec_id: spec_id.to_string(),
             ac_ref: ac_ref.map(str::to_string),
             phase,
-            command: cmd.to_string(),
+            command: Some(cmd.to_string()),
             watched_paths: vec!["flag.txt".to_string()],
-            executor: CheckExecutor::Harness,
+            executor: None,
         }
+    }
+
+    /// Give every criterion `cmd` watching `flag.txt` and approve the spec.
+    fn approve_all(store: &mut Store, spec_id: &str, cmd: &str) {
+        let spec = store.get_spec(spec_id).unwrap();
+        let mut acs = store.list_active_acs(spec_id).unwrap();
+        for ac in &mut acs {
+            ac.verification_cmd = Some(cmd.to_string());
+            ac.watched_paths = vec!["flag.txt".to_string()];
+        }
+        approve(store, &spec, &acs).unwrap();
+    }
+
+    #[test]
+    fn only_the_approved_contract_earns_trust() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        let mut store = Store::open_in_memory().unwrap();
+        let spec = Spec::new("Trust", "Evidence over claims");
+        store.create_spec(&spec).unwrap();
+        store
+            .add_ac(&AcceptanceCriterion::new(&spec.id, "AC-1", "flag", None))
+            .unwrap();
+        let after = |cmd| request(&spec.id, Some("AC-1"), CheckPhase::After, cmd);
+        let run = |store: &mut Store, req: &VerifyRequest| {
+            verify(store, workspace, req).map(|outcome| outcome.check.executor)
+        };
+
+        // Before approval nothing is trusted, and asking for trust fails.
+        let mut contract = after("test -f flag.txt");
+        assert_eq!(run(&mut store, &contract).unwrap(), CheckExecutor::AgentReported);
+        contract.executor = Some(CheckExecutor::Harness);
+        assert!(run(&mut store, &contract).is_err());
+
+        approve_all(&mut store, &spec.id, "test -f flag.txt");
+        assert_eq!(run(&mut store, &contract).unwrap(), CheckExecutor::Harness);
+
+        // Command and watched paths default to the contract.
+        let mut defaults = after("");
+        defaults.command = None;
+        defaults.watched_paths = Vec::new();
+        assert_eq!(run(&mut store, &defaults).unwrap(), CheckExecutor::Harness);
+
+        // Another command, other watched paths, or no criterion is a claim.
+        let mut other_watch = after("test -f flag.txt");
+        other_watch.watched_paths = vec!["other.txt".to_string()];
+        let mut standalone = after("test -f flag.txt");
+        standalone.ac_ref = None;
+        for req in [after("true"), other_watch, standalone] {
+            assert_eq!(run(&mut store, &req).unwrap(), CheckExecutor::AgentReported);
+            let mut claimed = req;
+            claimed.executor = Some(CheckExecutor::Ci);
+            assert!(run(&mut store, &claimed).is_err());
+        }
+        // The flag never existed, so the trusted result is still a failure.
+        assert_eq!(store.list_active_acs(&spec.id).unwrap()[0].status, AcStatus::Failing);
     }
 
     #[test]
@@ -252,6 +348,7 @@ mod tests {
         let ac_reg = AcceptanceCriterion::new(&spec_id, "AC-2", "regress", None);
         store.add_ac(&ac_fix).unwrap();
         store.add_ac(&ac_reg).unwrap();
+        approve_all(&mut store, &spec_id, "test -f flag.txt");
 
         // Fixed: baseline fails then after passes.
         let baseline = verify(
@@ -328,7 +425,7 @@ mod tests {
         store.add_ac(&ac).unwrap();
 
         let mut req = request(&spec_id, Some(&ac.id), CheckPhase::After, "printf 'ok'");
-        req.executor = CheckExecutor::AgentReported;
+        req.executor = Some(CheckExecutor::AgentReported);
         let outcome = verify(&mut store, workspace, &req).unwrap();
         assert!(outcome.check.passed);
         assert_eq!(outcome.check.stdout_excerpt, "ok");
@@ -367,6 +464,7 @@ mod tests {
         store.create_spec(&spec).unwrap();
         let ac = AcceptanceCriterion::new(&spec_id, "AC-1", "watched", None);
         store.add_ac(&ac).unwrap();
+        approve_all(&mut store, &spec_id, "printf v2 > flag.txt");
 
         let outcome = verify(
             &mut store,
@@ -400,6 +498,7 @@ mod tests {
         store.create_spec(&spec).unwrap();
         let ac = AcceptanceCriterion::new(&spec_id, "AC-1", "baseline", None);
         store.add_ac(&ac).unwrap();
+        approve_all(&mut store, &spec_id, "test -f flag.txt");
 
         // Trusted failing baseline recorded with non-normalized watch paths.
         let mut trusted_baseline =
