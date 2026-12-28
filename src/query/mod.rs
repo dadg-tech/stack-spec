@@ -121,6 +121,7 @@ pub struct AcTrace {
     pub checks: Vec<Check>,
     pub latest_baseline: Option<Check>,
     pub latest_after: Option<Check>,
+    pub agent_reported_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -179,28 +180,26 @@ pub fn trace(store: &Store, spec_id: &str, max_tokens: Option<usize>) -> Result<
             .filter(|check| check.ac_id.as_deref() == Some(ac.id.as_str()))
             .cloned()
             .collect();
+        // Evidence projections use trusted checks only; agent-reported checks
+        // are informational and can never become baseline/after evidence.
         let latest_baseline = ac_checks
             .iter()
             .rev()
-            .find(|check| check.phase == CheckPhase::Baseline)
+            .find(|check| check.phase == CheckPhase::Baseline && check.executor.is_trusted())
             .cloned();
-        // Trusted evidence always wins: agent-reported checks can never mask a
-        // failing or stale harness/ci check.
-        let latest_non_baseline = |trusted_only: bool| {
-            ac_checks
-                .iter()
-                .rev()
-                .find(|check| {
-                    matches!(check.phase, CheckPhase::After | CheckPhase::Review)
-                        && (!trusted_only || check.executor.is_trusted())
-                })
-                .cloned()
-        };
-        let latest_after = latest_non_baseline(true).or_else(|| latest_non_baseline(false));
-        let agent_reported_only = latest_after
-            .as_ref()
-            .map(|check| check.executor == CheckExecutor::AgentReported)
-            .unwrap_or(false);
+        let latest_after = ac_checks
+            .iter()
+            .rev()
+            .find(|check| {
+                matches!(check.phase, CheckPhase::After | CheckPhase::Review)
+                    && check.executor.is_trusted()
+            })
+            .cloned();
+        let agent_reported_only = latest_after.is_none()
+            && ac_checks.iter().any(|check| {
+                matches!(check.phase, CheckPhase::After | CheckPhase::Review)
+                    && check.executor == CheckExecutor::AgentReported
+            });
         let state = if agent_reported_only {
             AcEvidenceState::Unproven
         } else {
@@ -226,6 +225,7 @@ pub fn trace(store: &Store, spec_id: &str, max_tokens: Option<usize>) -> Result<
             checks: ac_checks,
             latest_baseline,
             latest_after,
+            agent_reported_only,
         });
     }
 
@@ -1213,6 +1213,62 @@ mod tests {
         assert!(projection.rendered.contains("unproven"));
         assert!(projection.rendered.contains("note=agent_reported_only"));
         assert!(!projection.rendered.contains("passing"));
+    }
+
+    #[test]
+    fn trace_uses_trusted_checks_only_for_baseline_and_after() {
+        let (mut store, spec_id) = setup_store();
+        let ac = AcceptanceCriterion::new(&spec_id, "AC-1", "desc", Some("cargo test".to_string()));
+        let ac_id = ac.id.clone();
+        store.add_ac(&ac).unwrap();
+
+        let mut agent_baseline =
+            Check::new(&spec_id, CheckPhase::Baseline, "cargo test", 1, false, 1, "d0");
+        agent_baseline.ac_id = Some(ac_id.clone());
+        agent_baseline.executor = CheckExecutor::AgentReported;
+        agent_baseline.timestamp = 200;
+        store.record_check(&agent_baseline).unwrap();
+
+        let mut agent_after =
+            Check::new(&spec_id, CheckPhase::After, "cargo test", 0, true, 1, "d1");
+        agent_after.ac_id = Some(ac_id.clone());
+        agent_after.executor = CheckExecutor::AgentReported;
+        agent_after.timestamp = 200;
+        store.record_check(&agent_after).unwrap();
+
+        let projection = trace(&store, &spec_id, None).unwrap();
+        let traced = &projection.acceptance[0];
+        assert!(traced.latest_baseline.is_none());
+        assert!(traced.latest_after.is_none());
+        assert!(traced.agent_reported_only);
+        assert_eq!(traced.state, AcEvidenceState::Unproven);
+
+        // Trusted checks win over newer agent-reported checks.
+        let mut trusted_baseline =
+            Check::new(&spec_id, CheckPhase::Baseline, "cargo test", 1, false, 1, "d0");
+        trusted_baseline.ac_id = Some(ac_id.clone());
+        trusted_baseline.executor = CheckExecutor::Ci;
+        trusted_baseline.timestamp = 100;
+        store.record_check(&trusted_baseline).unwrap();
+        let mut trusted_after =
+            Check::new(&spec_id, CheckPhase::After, "cargo test", 0, true, 1, "d1");
+        trusted_after.ac_id = Some(ac_id);
+        trusted_after.executor = CheckExecutor::Harness;
+        trusted_after.timestamp = 100;
+        store.record_check(&trusted_after).unwrap();
+
+        let projection = trace(&store, &spec_id, None).unwrap();
+        let traced = &projection.acceptance[0];
+        assert_eq!(
+            traced.latest_baseline.as_ref().map(|c| c.executor),
+            Some(CheckExecutor::Ci)
+        );
+        assert_eq!(
+            traced.latest_after.as_ref().map(|c| c.executor),
+            Some(CheckExecutor::Harness)
+        );
+        assert!(!traced.agent_reported_only);
+        assert_eq!(traced.state, AcEvidenceState::Passing);
     }
 
     #[test]

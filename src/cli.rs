@@ -2,7 +2,9 @@
 
 use crate::db::Store;
 use crate::error::{Result, SpecError};
+use crate::export;
 use crate::ir::{dead_end_line, decision_line, render_bench_text, render_compact, run_benchmark};
+use crate::mcp;
 use crate::model::{
     AcceptanceCriterion, CheckExecutor, CheckPhase, Constraint, ConstraintKind, DeadEnd, Decision,
     Spec, SpecStatus,
@@ -11,8 +13,10 @@ use crate::query;
 use crate::verify::{self, VerifyRequest};
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Parser)]
 #[command(name = "stack-spec", version, about)]
@@ -54,6 +58,33 @@ pub enum Command {
     Audit(AuditArgs),
     /// Audit and atomically close a spec with a completion record
     Close(CloseArgs),
+    /// Serve the embedded MCP server over stdio
+    Mcp,
+    /// Export a spec as Markdown for local-kb promotion
+    Promote(PromoteArgs),
+    /// Render a self-contained HTML report with an inline SVG Decision DAG
+    Render(RenderArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PromoteArgs {
+    #[arg(value_name = "SPEC_ID")]
+    pub spec_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct RenderArgs {
+    #[arg(value_name = "SPEC_ID")]
+    pub spec_id: String,
+    /// Render the HTML report (currently required)
+    #[arg(long)]
+    pub html: bool,
+    /// Write the report atomically to this path instead of stdout
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Optional Git base reference for the audit card
+    #[arg(long)]
+    pub base: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -282,6 +313,38 @@ impl Cli {
                     Ok(verify::render_close_text(&result))
                 }
             }
+            Command::Mcp => {
+                mcp::serve_stdio(&mut store)?;
+                Ok(String::new())
+            }
+            Command::Promote(args) => {
+                let export = export::promote(&store, &args.spec_id)?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&export)?)
+                } else {
+                    Ok(export.markdown)
+                }
+            }
+            Command::Render(args) => {
+                if !args.html {
+                    return Err(SpecError::InvalidInput(
+                        "render requires --html".to_string(),
+                    ));
+                }
+                let html = export::render_html(
+                    &mut store,
+                    &args.spec_id,
+                    &self.workspace,
+                    args.base.as_deref(),
+                )?;
+                match &args.out {
+                    Some(path) => {
+                        write_atomic(path, &html)?;
+                        Ok(format!("rendered {} to {}", args.spec_id, path.display()))
+                    }
+                    None => Ok(html),
+                }
+            }
         }
     }
 
@@ -425,6 +488,61 @@ impl Cli {
             Ok(dead_end_line(&dead_end))
         }
     }
+}
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write `contents` to `path` via a uniquely named sibling temp file opened
+/// with `create_new` and rename so readers never observe a partial report and
+/// predictable names can never follow a pre-existing symlink.
+fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| SpecError::InvalidInput(format!("invalid output path {}", path.display())))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+
+    for _ in 0..1024 {
+        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_name = format!(".{file_name}.tmp.{}.{counter}", std::process::id());
+        let temp_path = parent.join(temp_name);
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let write_result = (|| -> std::io::Result<()> {
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(&temp_path, path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err.into());
+        }
+        return Ok(());
+    }
+    Err(crate::error::SpecError::InvalidInput(format!(
+        "could not allocate a unique temp file for {}",
+        path.display()
+    )))
 }
 
 #[cfg(test)]
@@ -840,5 +958,183 @@ mod tests {
             "no-colon",
         ]);
         assert!(bad_ac.execute().is_err());
+    }
+
+    #[test]
+    fn promote_and_render_html_commands_run_and_write_output_file() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        let ws = workspace.to_str().unwrap();
+        let db = workspace.join("cli-export.sqlite");
+        let db_str = db.to_str().unwrap();
+
+        let init = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "init",
+            "--id",
+            "spec-export",
+            "--title",
+            "Search",
+            "--goal",
+            "Find things",
+            "--status",
+            "active",
+            "--allow",
+            "src/**",
+            "--kb",
+            "kb://search",
+            "--symbol",
+            "search_fts",
+            "--guard",
+            "ubiquitous:Index must be tokenized",
+            "--ac",
+            "AC-1:Search returns hits",
+        ]);
+        init.execute().unwrap();
+
+        let decide = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "decide",
+            "--spec",
+            "spec-export",
+            "--title",
+            "Use FTS5",
+            "--rationale",
+            "Bundled and fast",
+            "--reject",
+            "LIKE queries",
+            "--kb",
+            "kb://fts5",
+            "--symbol",
+            "search_fts",
+        ]);
+        decide.execute().unwrap();
+
+        let dead = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "dead-end",
+            "--spec",
+            "spec-export",
+            "--hypothesis",
+            "Use in-memory cache",
+            "--signal",
+            "Stale reads",
+            "--constraint",
+            "Strong consistency required",
+            "--glob",
+            "src/cache/**",
+        ]);
+        dead.execute().unwrap();
+
+        let promote = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "promote",
+            "spec-export",
+        ]);
+        let md = promote.execute().unwrap();
+        assert!(md.contains("## #decision"));
+        assert!(md.contains("## #rejected-options"));
+        assert!(md.contains("## #invariants"));
+        assert!(md.contains("kb://search"));
+        assert!(md.contains("kb://fts5"));
+        assert!(md.contains("symbol_id: search_fts"));
+        assert!(md.contains("Use FTS5"));
+        assert!(md.contains("Use in-memory cache"));
+        assert!(md.contains("Index must be tokenized"));
+
+        let promote_json = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "--json",
+            "promote",
+            "spec-export",
+        ]);
+        let value: serde_json::Value =
+            serde_json::from_str(&promote_json.execute().unwrap()).unwrap();
+        assert_eq!(value["spec_id"], "spec-export");
+        assert!(value["markdown"].as_str().unwrap().contains("## #invariants"));
+
+        // Render to stdout.
+        let render = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "render",
+            "spec-export",
+            "--html",
+        ]);
+        let html = render.execute().unwrap();
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("Audit Card"));
+        assert!(html.contains("Evidence Matrix"));
+        assert!(html.contains("<svg"));
+
+        // Render to file atomically via --out.
+        let out_path = workspace.join("reports").join("spec-export.html");
+        let out_str = out_path.to_str().unwrap();
+        let render_out = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "render",
+            "spec-export",
+            "--html",
+            "--out",
+            out_str,
+        ]);
+        let confirmation = render_out.execute().unwrap();
+        assert!(confirmation.contains("spec-export"));
+        assert!(confirmation.contains("spec-export.html"));
+        let written = std::fs::read_to_string(&out_path).unwrap();
+        assert!(written.starts_with("<!DOCTYPE html>"));
+        assert!(written.contains("Decision DAG"));
+        let entries: Vec<String> = fs::read_dir(workspace.join("reports"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["spec-export.html".to_string()]);
+
+        // Without --html the render command is rejected.
+        let render_no_flag = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "render",
+            "spec-export",
+        ]);
+        assert!(render_no_flag.execute().is_err());
+    }
+
+    #[test]
+    fn write_atomic_writes_and_leaves_no_temp_files() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("out").join("report.html");
+        write_atomic(&target, "first").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "first");
+        write_atomic(&target, "second").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+
+        let entries: Vec<String> = fs::read_dir(dir.path().join("out"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["report.html".to_string()]);
     }
 }

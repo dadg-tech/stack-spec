@@ -39,9 +39,26 @@ pub struct AuditException {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum AuditVerdict {
+    Pass,
+    Fail,
+}
+
+impl AuditVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditCard {
     pub spec_id: String,
+    pub verdict: AuditVerdict,
     pub exceptions: Vec<AuditException>,
     pub pass_rate: f64,
     pub ac_coverage_pct: f64,
@@ -166,12 +183,12 @@ pub fn audit(
         }
     }
 
-    // Standalone checks: latest trusted non-baseline per command, falling back
-    // to the latest any-executor check when only agent-reported evidence exists.
-    let mut standalone_any: Vec<Check> = Vec::new();
-    let mut standalone_trusted: Vec<Check> = Vec::new();
+    // Standalone checks: latest trusted non-baseline per command. Commands
+    // proven only by agent-reported checks are excluded from the pass_rate
+    // denominator because they are not trusted evidence.
+    let mut standalone_latest: Vec<Check> = Vec::new();
     for check in checks.iter() {
-        if !is_non_baseline(check) {
+        if !is_non_baseline(check) || !check.executor.is_trusted() {
             continue;
         }
         let linked_active = check
@@ -182,31 +199,15 @@ pub fn audit(
         if linked_active {
             continue;
         }
-        for bucket in if check.executor.is_trusted() {
-            vec![&mut standalone_any, &mut standalone_trusted]
+        if let Some(existing) = standalone_latest
+            .iter_mut()
+            .find(|item| item.command == check.command)
+        {
+            *existing = check.clone();
         } else {
-            vec![&mut standalone_any]
-        } {
-            if let Some(existing) = bucket
-                .iter_mut()
-                .find(|item| item.command == check.command)
-            {
-                *existing = check.clone();
-            } else {
-                bucket.push(check.clone());
-            }
+            standalone_latest.push(check.clone());
         }
     }
-    let standalone_latest: Vec<Check> = standalone_any
-        .iter()
-        .map(|check| {
-            standalone_trusted
-                .iter()
-                .find(|trusted| trusted.command == check.command)
-                .unwrap_or(check)
-                .clone()
-        })
-        .collect();
     // Only the latest standalone check per command contributes to metrics and
     // exceptions.
     for check in &standalone_latest {
@@ -278,6 +279,11 @@ pub fn audit(
         (proven_acs as f64 / acs.len() as f64) * 100.0
     };
 
+    let verdict = if exceptions.is_empty() {
+        AuditVerdict::Pass
+    } else {
+        AuditVerdict::Fail
+    };
     let scope_adherence_pct = git.scope_adherence_pct;
     let rendered = render_audit_card(
         &spec,
@@ -290,6 +296,7 @@ pub fn audit(
 
     Ok(AuditCard {
         spec_id: spec_id.to_string(),
+        verdict,
         exceptions,
         pass_rate,
         ac_coverage_pct,
@@ -571,6 +578,50 @@ mod tests {
             .any(|e| e.kind == AuditExceptionKind::Unproven));
         assert_eq!(card.pass_rate, 0.0);
         assert_eq!(card.ac_coverage_pct, 0.0);
+    }
+
+    #[test]
+    fn standalone_agent_reported_only_cannot_produce_pass_with_zero_pass_rate() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let spec = Spec::new("Standalone", "Agent only");
+        let spec_id = spec.id.clone();
+        store.create_spec(&spec).unwrap();
+
+        // Standalone agent-reported pass only: not trusted evidence, so it is
+        // excluded from the pass_rate denominator and the card stays PASS.
+        add_check(
+            &mut store,
+            &spec_id,
+            None,
+            CheckPhase::After,
+            true,
+            CheckExecutor::AgentReported,
+            &[],
+            "",
+        );
+        let card = audit(&mut store, &spec_id, dir.path(), None).unwrap();
+        assert!(card.exceptions.is_empty());
+        assert_eq!(card.verdict, AuditVerdict::Pass);
+        assert_eq!(card.pass_rate, 100.0);
+
+        // An AC proven only by agent-reported evidence is UNPROVEN: FAIL
+        // verdict with a 0% pass rate.
+        let ac = add_ac(&mut store, &spec_id, "AC-1");
+        add_check(
+            &mut store,
+            &spec_id,
+            Some(&ac.id),
+            CheckPhase::After,
+            true,
+            CheckExecutor::AgentReported,
+            &[],
+            "",
+        );
+        let card = audit(&mut store, &spec_id, dir.path(), None).unwrap();
+        assert!(card.exceptions.iter().any(|e| e.kind == AuditExceptionKind::Unproven));
+        assert_eq!(card.verdict, AuditVerdict::Fail);
+        assert_eq!(card.pass_rate, 0.0);
     }
 
     #[test]
