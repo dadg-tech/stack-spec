@@ -147,7 +147,8 @@ string_enum!(CheckExecutor {
 
 impl CheckExecutor {
     /// Trusted executors (`harness` and `ci`) produce evidence that may satisfy
-    /// an acceptance criterion or hide an earlier failure. `agent_reported`
+    /// an acceptance criterion or hide an earlier failure. `verify` only
+    /// records them for runs of an approved contract. `agent_reported`
     /// evidence is informational only.
     pub const fn is_trusted(self) -> bool {
         matches!(self, Self::Harness | Self::Ci)
@@ -187,6 +188,10 @@ pub struct Spec {
     pub symbol_refs: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// When a person last approved the verification contract.
+    pub approved_at: Option<i64>,
+    /// Digest of the approved contract; see `verify::approval`.
+    pub approved_digest: Option<String>,
 }
 
 impl Spec {
@@ -204,6 +209,8 @@ impl Spec {
             symbol_refs: Vec::new(),
             created_at: now,
             updated_at: now,
+            approved_at: None,
+            approved_digest: None,
         }
     }
 }
@@ -250,6 +257,8 @@ pub struct AcceptanceCriterion {
     pub code: String,
     pub description: String,
     pub verification_cmd: Option<String>,
+    /// Files and directories whose changes make this criterion's proof stale.
+    pub watched_paths: Vec<String>,
     pub status: AcStatus,
     pub t_valid: i64,
     pub t_invalid: Option<i64>,
@@ -271,6 +280,7 @@ impl AcceptanceCriterion {
             code: code.into(),
             description: description.into(),
             verification_cmd,
+            watched_paths: Vec::new(),
             status: AcStatus::Pending,
             t_valid: now,
             t_invalid: None,
@@ -297,6 +307,8 @@ pub struct Check {
     pub stdout_excerpt: String,
     pub stderr_excerpt: String,
     pub timestamp: i64,
+    /// Checkout the command ran in; stamped by the store.
+    pub workspace: Option<String>,
 }
 
 impl Check {
@@ -326,6 +338,7 @@ impl Check {
             stdout_excerpt: String::new(),
             stderr_excerpt: String::new(),
             timestamp: now_unix(),
+            workspace: None,
         }
     }
 }
@@ -442,6 +455,8 @@ pub struct Completion {
     pub ac_coverage_pct: f64,
     pub scope_adherence_pct: Option<f64>,
     pub created_at: i64,
+    /// Closed with `--force` despite a failing audit.
+    pub forced: bool,
 }
 
 impl Completion {
@@ -461,6 +476,7 @@ impl Completion {
             ac_coverage_pct,
             scope_adherence_pct: None,
             created_at: now_unix(),
+            forced: false,
         }
     }
 }

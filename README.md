@@ -6,11 +6,13 @@
 
 ## Architecture invariants
 
-- **Evidence over claims:** acceptance criteria are proven by trusted harness/CI checks; agent-reported checks never satisfy an AC.
+- **Evidence over claims:** a person approves each criterion's command and watched paths. Only `stack-spec` running that exact contract proves the criterion; any other check is recorded as `agent_reported`. Changing the contract revokes approval.
 - **Staleness is live:** checks pin BLAKE3 digests of watched paths; when inputs change, audit marks them `stale` until re-verified.
 - **Bi-temporal history:** superseding decisions, dead ends, and guards preserves invalidated records with validity timestamps.
-- **Exceptions first:** audits report `fail`, `stale`, `unproven`, and `out_of_scope` before metrics.
-- **Local and portable:** one SQLite database per workspace (or `--db`), zero network calls, zero `unsafe`.
+- **Closing is gated:** `close` refuses a failing audit. `--force` overrides it and is recorded with the completion.
+- **Shared knowledge, local evidence:** all worktrees of a repository share specs, decisions, and dead ends. A check only counts in the checkout it ran in.
+- **Exceptions first:** audits report `unapproved`, `fail`, `stale`, `unproven`, and `out_of_scope` before metrics.
+- **Local and portable:** one SQLite database per repository, or per subdirectory when `--workspace` points at one (or `--db`), zero network calls, zero `unsafe`.
 
 ## CLI usage
 
@@ -22,13 +24,17 @@ stack-spec --workspace . init \
   --allow "src/**" --modify "src/**" --forbid "secrets/**" \
   --kb "kb://arch/spec" --symbol "Store::open" \
   --guard "unwanted:Never hard-delete history" \
-  --ac "AC-1:Core check passes"
+  --ac "AC-1:Core check passes" \
+  --ac-cmd "AC-1:cargo test" \
+  --ac-watch "AC-1:src" --ac-watch "AC-1:Cargo.toml"
+
+stack-spec approve "$spec_id"        # run by a person in a terminal
 
 stack-spec guardrails src/lib.rs
-stack-spec verify --spec "$spec_id" --ac AC-1 --phase baseline --watch src/lib.rs --cmd "cargo test"
+stack-spec verify --spec "$spec_id" --ac AC-1 --phase baseline
 stack-spec dead-end --spec "$spec_id" --hypothesis "SQL LIKE" --signal "Slow scan" --constraint "Use FTS5" --glob "src/**"
 stack-spec decide --spec "$spec_id" --title "Use FTS5" --rationale "Fast ranking" --reject "SQL LIKE" --kb "kb://sqlite"
-stack-spec verify --spec "$spec_id" --ac AC-1 --phase after --watch src/lib.rs --cmd "cargo test"
+stack-spec verify --spec "$spec_id" --ac AC-1 --phase after
 stack-spec audit "$spec_id"          # add --json for structured verdict/metrics
 stack-spec render "$spec_id" --html --out /tmp/stack-spec-report.html
 stack-spec close "$spec_id" --summary "MVP verified"
@@ -40,6 +46,16 @@ stack-spec bench
 ```
 
 Global flags: `--workspace <dir>`, `--db <path>`, `--json`.
+
+## Trust model
+
+Approval needs an interactive terminal and a typed confirmation, and is not available over MCP. `approve` also accepts `--ac-cmd` and `--ac-watch` to fill in or replace a criterion's contract; replacing one makes its earlier evidence stale.
+
+`audit` warns when a criterion was never seen failing, because its check may not exercise the change. Run `--phase baseline` before editing to avoid that.
+
+This stops an agent from proving its own work with a check it picked. It is not a security boundary: a process running as your user can fake a terminal, edit the SQLite file, or weaken the tests an approved command runs. Review test changes, and use CI where you need isolation.
+
+Databases from before approval existed are migrated in place. Their checks become `agent_reported`, because callers could label them as trusted. A database keyed by a worktree path is not merged into the shared one; open it with `--db`.
 
 ## MCP server
 

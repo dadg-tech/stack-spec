@@ -132,6 +132,7 @@ pub fn render_html(
 
 fn exception_label(kind: verify::AuditExceptionKind) -> &'static str {
     match kind {
+        verify::AuditExceptionKind::Unapproved => "unapproved",
         verify::AuditExceptionKind::Fail => "fail",
         verify::AuditExceptionKind::Stale => "stale",
         verify::AuditExceptionKind::Unproven => "unproven",
@@ -179,6 +180,14 @@ fn render_audit_card(
                 target,
                 escape_html(&exception.message)
             );
+        }
+        html.push_str("</ul>\n");
+    }
+
+    if !card.warnings.is_empty() {
+        html.push_str("<h3>Warnings</h3>\n<ul class=\"warnings\">\n");
+        for warning in &card.warnings {
+            let _ = writeln!(html, "<li>{}</li>", escape_html(warning));
         }
         html.push_str("</ul>\n");
     }
@@ -559,6 +568,7 @@ main { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column;
 .exception-unproven { border-left-color: #0969da; }
 .exception-out-of-scope { border-left-color: #8250df; }
 .badge { display: inline-block; font-size: 0.75rem; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: #eaeef2; color: #24292f; margin-right: 4px; }
+.badge-unapproved { background: #ffebe9; color: #cf222e; }
 .badge-fail { background: #ffebe9; color: #cf222e; }
 .badge-stale { background: #fff8c5; color: #7d4e00; }
 .badge-unproven { background: #ddf4ff; color: #0969da; }
@@ -618,6 +628,13 @@ mod tests {
         Decision, Edge, EdgeKind, Spec, SpecStatus,
     };
     use tempfile::tempdir;
+
+    fn approve_as_is(store: &mut Store, spec_id: &str) {
+        let spec = store.get_spec(spec_id).unwrap();
+        let acs = store.list_active_acs(spec_id).unwrap();
+        let digest = verify::approval::contract_digest(&spec, &acs).unwrap();
+        store.approve_contract(spec_id, &acs, &digest).unwrap();
+    }
 
     fn seed_store(with_xss: bool) -> (Store, String) {
         let mut store = Store::open_in_memory().unwrap();
@@ -742,6 +759,7 @@ mod tests {
                 EdgeKind::Blocks,
             ))
             .unwrap();
+        approve_as_is(&mut store, &spec.id);
 
         (store, spec.id)
     }
@@ -847,6 +865,7 @@ mod tests {
         );
         standalone.executor = CheckExecutor::AgentReported;
         store2.record_check(&standalone).unwrap();
+        approve_as_is(&mut store2, "spec-standalone");
         let html2 = render_html(&mut store2, "spec-standalone", dir.path(), None).unwrap();
         assert!(html2.contains("verdict verdict-pass\">PASS"));
         assert!(html2.contains("<span class=\"metric-value\">100.00%</span>"));

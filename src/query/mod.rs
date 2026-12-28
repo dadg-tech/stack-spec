@@ -68,6 +68,24 @@ pub fn guardrails(
         }
     }
 
+    // What failed in finished work still applies to the same files. Only
+    // dead ends tied to one of the given paths carry over, so closed specs
+    // don't flood unrelated tasks.
+    if spec_id.is_none() && !paths.is_empty() {
+        for spec in store.list_specs()? {
+            if spec.status != SpecStatus::Closed {
+                continue;
+            }
+            for dead_end in store.list_active_dead_ends(&spec.id)? {
+                if !dead_end.scope_globs.is_empty()
+                    && glob_matches_paths(&dead_end.scope_globs, paths)?
+                {
+                    dead_ends.push(dead_end);
+                }
+            }
+        }
+    }
+
     let mut static_lines = Vec::new();
     for spec in &specs {
         static_lines.push(spec_line(spec));
@@ -570,11 +588,12 @@ pub fn why(
     }
     for completion in &completions {
         dynamic_lines.push(format!(
-            "@completion {} {} pass_rate={:.2} ac_coverage={:.2}",
+            "@completion {} {} pass_rate={:.2} ac_coverage={:.2}{}",
             sanitize(&completion.id),
             sanitize(&completion.summary),
             completion.pass_rate,
-            completion.ac_coverage_pct
+            completion.ac_coverage_pct,
+            if completion.forced { " forced=true" } else { "" }
         ));
     }
     for traversed in &edges {
@@ -847,6 +866,27 @@ mod tests {
         let p2 = guardrails(&store2, None, &[], None).unwrap();
         assert_eq!(p2.specs.len(), 1);
         assert_eq!(p2.specs[0].id, draft_id);
+    }
+
+    #[test]
+    fn guardrails_carry_over_matching_dead_ends_from_closed_specs() {
+        let (mut store, spec_id) = setup_store();
+        for (id, globs) in [("de-db", vec!["src/db/**".to_string()]), ("de-global", vec![])] {
+            let mut dead_end = DeadEnd::new(&spec_id, "hyp", "sig", "rule");
+            dead_end.id = id.to_string();
+            dead_end.scope_globs = globs;
+            store.record_dead_end(&dead_end).unwrap();
+        }
+        store.update_spec_status(&spec_id, SpecStatus::Closed).unwrap();
+
+        let ids = |paths: &[String]| -> Vec<String> {
+            let projection = guardrails(&store, None, paths, None).unwrap();
+            assert!(projection.specs.is_empty());
+            projection.dead_ends.into_iter().map(|item| item.id).collect()
+        };
+        assert_eq!(ids(&["src/db/x.rs".to_string()]), vec!["de-db"]);
+        assert!(ids(&["src/ui/x.rs".to_string()]).is_empty());
+        assert!(ids(&[]).is_empty());
     }
 
     fn add_ac_with_checks(

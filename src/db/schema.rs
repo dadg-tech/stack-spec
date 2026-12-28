@@ -1,14 +1,17 @@
 use crate::error::{Result, SpecError};
 use rusqlite::{Connection, TransactionBehavior};
 
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     match version {
-        0 => {
-            tx.execute_batch(SCHEMA_V1)?;
+        0 | 1 => {
+            if version == 0 {
+                tx.execute_batch(SCHEMA_V1)?;
+            }
+            tx.execute_batch(SCHEMA_V2)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             Ok(())
@@ -19,6 +22,20 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         ))),
     }
 }
+
+/// Adds contract approval, per-checkout evidence, and forced closes. Version 1
+/// let callers label their own checks as trusted, so those labels are dropped
+/// and the criteria they satisfied go back to pending.
+const SCHEMA_V2: &str = r#"
+ALTER TABLE specs ADD COLUMN approved_at INTEGER;
+ALTER TABLE specs ADD COLUMN approved_digest TEXT;
+ALTER TABLE acceptance_criteria ADD COLUMN watched_paths TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE checks ADD COLUMN workspace TEXT;
+ALTER TABLE completions ADD COLUMN forced INTEGER NOT NULL DEFAULT 0;
+UPDATE checks SET executor = 'agent_reported';
+UPDATE acceptance_criteria SET status = 'pending'
+    WHERE status IN ('passing', 'failing', 'stale');
+"#;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS specs (
@@ -152,3 +169,36 @@ CREATE INDEX IF NOT EXISTS idx_edges_from_id ON edges(from_id);
 CREATE INDEX IF NOT EXISTS idx_edges_to_id ON edges(to_id);
 CREATE INDEX IF NOT EXISTS idx_edges_spec_id ON edges(spec_id);
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrating_v1_drops_self_assigned_trust_and_keeps_history() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO specs VALUES ('s','t','g','active','[]','[]','[]','[]','[]',1,1);
+             INSERT INTO acceptance_criteria VALUES ('a','s','AC-1','d',NULL,'passing',1,NULL,1,1);
+             INSERT INTO checks VALUES ('c','s','a','after','true',0,1,1,'d','[]','harness',0,'','',1);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        // Opening an already migrated database is a no-op.
+        migrate(&mut conn).unwrap();
+        let (executor, status, unapproved): (String, String, i64) = conn
+            .query_row(
+                "SELECT executor, (SELECT status FROM acceptance_criteria),
+                        (SELECT COUNT(*) FROM specs WHERE approved_digest IS NULL)
+                 FROM checks",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(executor, "agent_reported");
+        assert_eq!(status, "pending");
+        assert_eq!(unapproved, 1);
+    }
+}

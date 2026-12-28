@@ -1,7 +1,9 @@
 //! End-to-end lifecycle tests against the compiled `stack-spec` binary.
 
 use serde_json::{Value, json};
+use stack_spec::db::Store;
 use stack_spec::ir::budget::count_tokens;
+use stack_spec::verify::approval::approve;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::Path;
@@ -54,6 +56,140 @@ fn git(workspace: &Path, args: &[&str]) {
         args,
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Stand in for the interactive `approve` prompt, which tests can't answer.
+fn approve_as_person(db: &Path, spec_id: &str) {
+    let mut store = Store::open(db).unwrap();
+    let spec = store.get_spec(spec_id).unwrap();
+    let acs = store.list_active_acs(spec_id).unwrap();
+    approve(&mut store, &spec, &acs).unwrap();
+}
+
+fn commit_all(workspace: &Path) {
+    git(workspace, &["add", "."]);
+    git(
+        workspace,
+        &[
+            "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+            "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "base",
+        ],
+    );
+}
+
+#[test]
+fn agent_cannot_prove_a_criterion_with_its_own_command() {
+    let temp = tempdir().unwrap();
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).unwrap();
+    let db = temp.path().join("specs.sqlite");
+    run_ok(
+        &workspace,
+        &db,
+        &[
+            "init", "--id", "s", "--title", "t", "--goal", "g", "--status", "active",
+            "--ac", "AC-1:Search is fast",
+            "--ac-cmd", "AC-1:test -f fast.txt",
+            "--ac-watch", "AC-1:fast.txt",
+        ],
+    );
+
+    // Approval through a pipe is refused.
+    let approve = run_cli(&workspace, &db, &["approve", "s"]);
+    assert!(!approve.status.success());
+    assert!(stderr(&approve).contains("interactive terminal"));
+
+    let cheat = ["verify", "--spec", "s", "--ac", "AC-1", "--cmd", "true"];
+    let refused_close = || {
+        let close = run_cli(&workspace, &db, &["close", "s", "--summary", "done"]);
+        assert!(!close.status.success(), "{}", stdout(&close));
+        stderr(&close)
+    };
+    assert!(run_ok(&workspace, &db, &cheat).contains("executor=agent_reported"));
+    assert!(refused_close().contains("@exception unapproved"));
+
+    approve_as_person(&db, "s");
+    run_ok(&workspace, &db, &cheat);
+    let mut claimed = cheat.to_vec();
+    claimed.extend(["--executor", "harness"]);
+    assert!(!run_cli(&workspace, &db, &claimed).status.success());
+    assert!(refused_close().contains("@exception unproven AC-1"));
+
+    // The approved command proves it, with command and paths from the contract.
+    let real = ["verify", "--spec", "s", "--ac", "AC-1"];
+    let mut baseline = real.to_vec();
+    baseline.extend(["--phase", "baseline"]);
+    assert!(run_ok(&workspace, &db, &baseline).contains("passed=false"));
+    fs::write(workspace.join("fast.txt"), "yes").unwrap();
+    assert!(run_ok(&workspace, &db, &real).contains("executor=harness"));
+    let closed = run_ok(&workspace, &db, &["close", "s", "--summary", "done"]);
+    assert!(closed.contains("completed=true"));
+    assert!(!closed.contains("forced") && !closed.contains("@warning"), "{closed}");
+}
+
+#[test]
+fn worktrees_share_knowledge_but_not_evidence() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let worktree = temp.path().join("task");
+    let state = temp.path().join("state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "one").unwrap();
+    git(&repo, &["init", "-q"]);
+    commit_all(&repo);
+    git(&repo, &["worktree", "add", "-q", worktree.to_str().unwrap()]);
+
+    let run = |workspace: &Path, args: &[&str]| {
+        let output = Command::new(BIN)
+            .env("STACK_SPEC_STATE_DIR", &state)
+            .arg("--workspace")
+            .arg(workspace)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        stdout(&output)
+    };
+    run(
+        &worktree,
+        &[
+            "init", "--id", "s", "--title", "t", "--goal", "g", "--status", "active",
+            "--ac", "AC-1:Builds", "--ac-cmd", "AC-1:true", "--ac-watch", "AC-1:src",
+        ],
+    );
+    run(
+        &worktree,
+        &[
+            "dead-end", "--spec", "s", "--hypothesis", "SQL LIKE", "--signal", "Slow scan",
+            "--constraint", "Use FTS5", "--glob", "src/**",
+        ],
+    );
+    let dbs: Vec<_> = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sqlite"))
+        .collect();
+    assert_eq!(dbs.len(), 1);
+    approve_as_person(&dbs[0], "s");
+
+    fs::write(worktree.join("src/lib.rs"), "two").unwrap();
+    run(&worktree, &["verify", "--spec", "s", "--ac", "AC-1"]);
+
+    // The main checkout sees the spec and approval, but has proven nothing.
+    let main_audit = run(&repo, &["audit", "s"]);
+    assert!(main_audit.contains("@exception unproven AC-1"), "{main_audit}");
+    assert!(!main_audit.contains("unapproved"), "{main_audit}");
+    assert!(run(&repo, &["trace", "s"]).contains("@ac AC-1 [pending]"));
+
+    // Auditing there must not make the worktree's proof stale.
+    assert!(run(&worktree, &["audit", "s"]).contains("exceptions=0"));
+    assert!(run(&worktree, &["trace", "s"]).contains("@ac AC-1 [passing]"));
+
+    // The dead end outlives both the task and its worktree.
+    run(&worktree, &["close", "s", "--summary", "done"]);
+    git(&repo, &["worktree", "remove", "--force", worktree.to_str().unwrap()]);
+    let guardrails = run(&repo, &["guardrails", "src/lib.rs"]);
+    assert!(guardrails.contains("hyp=SQL LIKE"), "{guardrails}");
 }
 
 #[test]
@@ -129,8 +265,13 @@ fn full_cli_lifecycle_in_git_workspace() {
             "unwanted:Never hard-delete history",
             "--ac",
             "AC-1:Core check passes",
+            "--ac-cmd",
+            "AC-1:test -f src/lib.rs",
+            "--ac-watch",
+            "AC-1:src/lib.rs",
         ],
     );
+    approve_as_person(&db, "spec-e2e");
     assert!(init_out.contains("@spec spec-e2e [active]"));
     assert!(init_out.contains("@guard"));
     assert!(init_out.contains("@ac AC-1"));

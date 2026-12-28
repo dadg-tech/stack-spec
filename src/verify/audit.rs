@@ -1,9 +1,10 @@
 //! Exceptions-first audit card and atomic spec close.
 
 use crate::db::Store;
-use crate::error::Result;
+use crate::error::{Result, SpecError};
 use crate::ir::sanitize;
 use crate::model::{Check, CheckExecutor, CheckPhase, Completion, Spec};
+use crate::verify::approval::is_approved;
 use crate::verify::digest::refresh_staleness;
 use crate::verify::git::{GitReport, inspect_git};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditExceptionKind {
+    Unapproved,
     Fail,
     Stale,
     Unproven,
@@ -21,6 +23,7 @@ pub enum AuditExceptionKind {
 impl AuditExceptionKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Unapproved => "unapproved",
             Self::Fail => "fail",
             Self::Stale => "stale",
             Self::Unproven => "unproven",
@@ -60,6 +63,8 @@ pub struct AuditCard {
     pub spec_id: String,
     pub verdict: AuditVerdict,
     pub exceptions: Vec<AuditException>,
+    /// Weak evidence worth a look; does not affect the verdict.
+    pub warnings: Vec<String>,
     pub pass_rate: f64,
     pub ac_coverage_pct: f64,
     pub scope_adherence_pct: Option<f64>,
@@ -88,6 +93,17 @@ fn has_valid_proof(checks: &[Check], ac_id: &str) -> bool {
             && check.passed
             && !check.stale
             && check.executor != CheckExecutor::AgentReported
+    })
+}
+
+/// True when the criterion's check was seen failing before the work, which
+/// shows that it can tell done from not done.
+fn has_failing_baseline(checks: &[Check], ac_id: &str) -> bool {
+    checks.iter().any(|check| {
+        check.ac_id.as_deref() == Some(ac_id)
+            && check.phase == CheckPhase::Baseline
+            && !check.passed
+            && check.executor.is_trusted()
     })
 }
 
@@ -121,6 +137,25 @@ pub fn audit(
     let mut unproven: Vec<AuditException> = Vec::new();
     let mut out_of_scope: Vec<AuditException> = Vec::new();
 
+    let mut warnings: Vec<String> = Vec::new();
+    let unapproved = if is_approved(&spec, &acs)? {
+        None
+    } else {
+        let message = if spec.approved_digest.is_some() {
+            "contract changed after approval; a person must run `stack-spec approve` again"
+        } else {
+            "contract not approved; a person must run `stack-spec approve`"
+        };
+        Some(AuditException {
+            kind: AuditExceptionKind::Unapproved,
+            ac_id: None,
+            ac_code: None,
+            check_id: None,
+            path: None,
+            message: message.to_string(),
+        })
+    };
+
     let mut evaluated: Vec<Check> = Vec::new();
     let mut proven_acs = 0usize;
 
@@ -129,6 +164,12 @@ pub fn audit(
         let proven = has_valid_proof(&checks, &ac.id);
         if proven {
             proven_acs += 1;
+            if !has_failing_baseline(&checks, &ac.id) {
+                warnings.push(format!(
+                    "{} was never seen failing, so its check may not exercise the change",
+                    sanitize(&ac.code)
+                ));
+            }
         }
         if let Some(check) = latest {
             evaluated.push(check.clone());
@@ -254,8 +295,9 @@ pub fn audit(
     }
 
     let mut exceptions = Vec::with_capacity(
-        fails.len() + stales.len() + unproven.len() + out_of_scope.len(),
+        1 + fails.len() + stales.len() + unproven.len() + out_of_scope.len(),
     );
+    exceptions.extend(unapproved);
     exceptions.extend(fails);
     exceptions.extend(stales);
     exceptions.extend(unproven);
@@ -288,6 +330,7 @@ pub fn audit(
     let rendered = render_audit_card(
         &spec,
         &exceptions,
+        &warnings,
         pass_rate,
         ac_coverage_pct,
         scope_adherence_pct,
@@ -298,6 +341,7 @@ pub fn audit(
         spec_id: spec_id.to_string(),
         verdict,
         exceptions,
+        warnings,
         pass_rate,
         ac_coverage_pct,
         scope_adherence_pct,
@@ -309,6 +353,7 @@ pub fn audit(
 fn render_audit_card(
     spec: &Spec,
     exceptions: &[AuditException],
+    warnings: &[String],
     pass_rate: f64,
     ac_coverage_pct: f64,
     scope_adherence_pct: Option<f64>,
@@ -340,6 +385,9 @@ fn render_audit_card(
             sanitize(&exception.message)
         ));
     }
+    for warning in warnings {
+        lines.push(format!("@warning {warning}"));
+    }
     lines.push(format!(
         "@metrics pass_rate={} ac_coverage={} scope_adherence={}",
         format_pct(pass_rate),
@@ -364,21 +412,32 @@ fn render_audit_card(
 }
 
 /// Compute the audit card and atomically record a completion while marking
-/// the spec as `Closed` inside a single `BEGIN IMMEDIATE` transaction.
+/// the spec as `Closed` inside a single `BEGIN IMMEDIATE` transaction. A
+/// failing audit blocks the close unless `force` is set, and a forced close is
+/// recorded as such.
 pub fn close(
     store: &mut Store,
     spec_id: &str,
     workspace: &Path,
     summary: &str,
     base_ref: Option<&str>,
+    force: bool,
 ) -> Result<CloseResult> {
     let audit_card = audit(store, spec_id, workspace, base_ref)?;
+    let failed = audit_card.verdict == AuditVerdict::Fail;
+    if failed && !force {
+        return Err(SpecError::InvalidInput(format!(
+            "audit failed, spec {spec_id} stays open (--force records a forced close)\n{}",
+            audit_card.rendered
+        )));
+    }
     let mut completion = Completion::new(
         spec_id,
         summary,
         audit_card.pass_rate,
         audit_card.ac_coverage_pct,
     );
+    completion.forced = failed;
     completion.base_sha = audit_card.git.base_sha.clone();
     completion.head_sha = audit_card.git.head_sha.clone();
     completion.scope_adherence_pct = audit_card.scope_adherence_pct;
@@ -392,7 +451,7 @@ pub fn close(
 /// Render a close result as compact text.
 pub fn render_close_text(result: &CloseResult) -> String {
     format!(
-        "{}\n@close {} completed=true summary=\"{}\" pass_rate={} ac_coverage={} scope_adherence={}",
+        "{}\n@close {} completed=true summary=\"{}\" pass_rate={} ac_coverage={} scope_adherence={}{}",
         result.audit.rendered,
         sanitize(&result.completion.spec_id),
         sanitize(&result.completion.summary),
@@ -402,7 +461,12 @@ pub fn render_close_text(result: &CloseResult) -> String {
             .completion
             .scope_adherence_pct
             .map(format_pct)
-            .unwrap_or_else(|| "n/a".to_string())
+            .unwrap_or_else(|| "n/a".to_string()),
+        if result.completion.forced {
+            " forced=true"
+        } else {
+            ""
+        }
     )
 }
 
@@ -412,6 +476,7 @@ mod tests {
     use crate::model::{
         AcStatus, AcceptanceCriterion, Check, CheckExecutor, CheckPhase, Spec, SpecStatus,
     };
+    use crate::verify::approval::contract_digest;
     use std::fs;
     use std::process::Command as ProcessCommand;
     use tempfile::tempdir;
@@ -420,6 +485,15 @@ mod tests {
         let ac = AcceptanceCriterion::new(spec_id, code, "desc", None);
         store.add_ac(&ac).unwrap();
         ac
+    }
+
+    /// Approve the spec as stored, skipping contract validation so tests can
+    /// use criteria without commands.
+    fn approve_as_is(store: &mut Store, spec_id: &str) {
+        let spec = store.get_spec(spec_id).unwrap();
+        let acs = store.list_active_acs(spec_id).unwrap();
+        let digest = contract_digest(&spec, &acs).unwrap();
+        store.approve_contract(spec_id, &acs, &digest).unwrap();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -518,6 +592,7 @@ mod tests {
         // Mutate watched file so AC-2 goes stale during audit refresh.
         fs::write(workspace.join("watched.txt"), b"v2").unwrap();
 
+        approve_as_is(&mut store, &spec_id);
         let card = audit(&mut store, &spec_id, workspace, None).unwrap();
         let kinds: Vec<AuditExceptionKind> = card.exceptions.iter().map(|e| e.kind).collect();
         // Strict exceptions-first ordering: fail, stale, unproven, out_of_scope.
@@ -547,16 +622,17 @@ mod tests {
     }
 
     #[test]
-    fn audit_empty_spec_is_fully_passing_and_agent_reported_is_unproven() {
+    fn audit_reports_unapproved_spec_and_agent_reported_as_unproven() {
         let dir = tempdir().unwrap();
         let mut store = Store::open_in_memory().unwrap();
         let spec = Spec::new("Empty", "Nothing");
         let spec_id = spec.id.clone();
         store.create_spec(&spec).unwrap();
         let card = audit(&mut store, &spec_id, dir.path(), None).unwrap();
-        assert!(card.exceptions.is_empty());
-        assert_eq!(card.pass_rate, 100.0);
-        assert_eq!(card.ac_coverage_pct, 100.0);
+        // A spec without criteria can't be approved, so it can't pass.
+        assert_eq!(card.verdict, AuditVerdict::Fail);
+        assert_eq!(card.exceptions.len(), 1);
+        assert_eq!(card.exceptions[0].kind, AuditExceptionKind::Unapproved);
         assert_eq!(card.scope_adherence_pct, None);
 
         // AC with only agent-reported pass -> unproven, 0 pass rate.
@@ -590,6 +666,7 @@ mod tests {
 
         // Standalone agent-reported pass only: not trusted evidence, so it is
         // excluded from the pass_rate denominator and the card stays PASS.
+        approve_as_is(&mut store, &spec_id);
         add_check(
             &mut store,
             &spec_id,
@@ -644,7 +721,16 @@ mod tests {
             "",
         );
 
-        let result = close(&mut store, &spec.id, dir.path(), "done", None).unwrap();
+        // The gate holds until the contract is approved.
+        assert!(close(&mut store, &spec.id, dir.path(), "done", None, false).is_err());
+        assert_eq!(store.get_spec(&spec.id).unwrap().status, SpecStatus::Active);
+        assert!(store.list_completions(&spec.id).unwrap().is_empty());
+        approve_as_is(&mut store, &spec.id);
+
+        let result = close(&mut store, &spec.id, dir.path(), "done", None, false).unwrap();
+        assert!(!result.completion.forced);
+        // Passing without ever failing is allowed but pointed out.
+        assert_eq!(result.audit.warnings.len(), 1);
         assert_eq!(result.completion.summary, "done");
         assert_eq!(result.completion.pass_rate, 100.0);
         assert_eq!(result.completion.ac_coverage_pct, 100.0);
@@ -718,10 +804,12 @@ mod tests {
         spec.status = SpecStatus::Active;
         store.create_spec(&spec).unwrap();
 
-        let first = close(&mut store, &spec.id, dir.path(), "done", None).unwrap();
+        let first = close(&mut store, &spec.id, dir.path(), "done", None, true).unwrap();
+        assert!(render_close_text(&first).ends_with("forced=true"));
         assert_eq!(store.list_completions(&spec.id).unwrap().len(), 1);
+        assert!(store.list_completions(&spec.id).unwrap()[0].forced);
 
-        let second = close(&mut store, &spec.id, dir.path(), "again", None);
+        let second = close(&mut store, &spec.id, dir.path(), "again", None, true);
         assert!(matches!(second, Err(crate::error::SpecError::InvalidInput(_))));
         let completions = store.list_completions(&spec.id).unwrap();
         assert_eq!(completions.len(), 1);

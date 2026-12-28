@@ -10,11 +10,14 @@ use crate::model::{
     Spec, SpecStatus,
 };
 use crate::query;
+use crate::verify::approval::{
+    approve, render_contract, set_contract_entries, validate_contract,
+};
 use crate::verify::{self, VerifyRequest};
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,7 +27,7 @@ pub struct Cli {
     /// Workspace root directory (defaults to the current directory)
     #[arg(long, global = true, default_value = ".")]
     pub workspace: PathBuf,
-    /// Explicit SQLite database path (overrides the per-workspace default)
+    /// Explicit SQLite database path (overrides the per-repository default)
     #[arg(long, global = true)]
     pub db: Option<PathBuf>,
     /// Print JSON instead of compact IR
@@ -58,12 +61,26 @@ pub enum Command {
     Audit(AuditArgs),
     /// Audit and atomically close a spec with a completion record
     Close(CloseArgs),
+    /// Approve a spec's verification commands (interactive; run by a person)
+    Approve(ApproveArgs),
     /// Serve the embedded MCP server over stdio
     Mcp,
     /// Export a spec as Markdown for local-kb promotion
     Promote(PromoteArgs),
     /// Render a self-contained HTML report with an inline SVG Decision DAG
     Render(RenderArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ApproveArgs {
+    #[arg(value_name = "SPEC_ID")]
+    pub spec_id: String,
+    /// Set a criterion's command before approving, as CODE:COMMAND
+    #[arg(long = "ac-cmd", num_args = 1..)]
+    pub ac_cmd: Vec<String>,
+    /// Set a criterion's watched files or directories, as CODE:PATH
+    #[arg(long = "ac-watch", num_args = 1..)]
+    pub ac_watch: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -91,14 +108,18 @@ pub struct RenderArgs {
 pub struct VerifyArgs {
     #[arg(long = "spec")]
     pub spec: String,
+    /// Command to run; defaults to the criterion's own
     #[arg(long = "cmd")]
-    pub cmd: String,
+    pub cmd: Option<String>,
     #[arg(long = "ac")]
     pub ac: Option<String>,
     #[arg(long = "phase", default_value = "after")]
     pub phase: String,
-    #[arg(long = "executor", default_value = "harness")]
-    pub executor: String,
+    /// Who ran the check. By default, runs of the approved contract count as
+    /// `harness` and everything else as `agent_reported`
+    #[arg(long = "executor")]
+    pub executor: Option<String>,
+    /// Files or directories to watch; defaults to the criterion's own
     #[arg(long = "watch", num_args = 1..)]
     pub watch: Vec<String>,
 }
@@ -119,6 +140,9 @@ pub struct CloseArgs {
     pub summary: String,
     #[arg(long = "base")]
     pub base: Option<String>,
+    /// Close despite a failing audit; recorded as a forced close
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -145,6 +169,12 @@ pub struct InitArgs {
     pub guard: Vec<String>,
     #[arg(long = "ac", num_args = 1..)]
     pub ac: Vec<String>,
+    /// Verification command for a criterion, as CODE:COMMAND
+    #[arg(long = "ac-cmd", num_args = 1..)]
+    pub ac_cmd: Vec<String>,
+    /// File or directory whose changes make the proof stale, as CODE:PATH
+    #[arg(long = "ac-watch", num_args = 1..)]
+    pub ac_watch: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -306,6 +336,7 @@ impl Cli {
                     &self.workspace,
                     &args.summary,
                     args.base.as_deref(),
+                    args.force,
                 )?;
                 if self.json {
                     Ok(serde_json::to_string_pretty(&result)?)
@@ -313,6 +344,7 @@ impl Cli {
                     Ok(verify::render_close_text(&result))
                 }
             }
+            Command::Approve(args) => self.run_approve(&mut store, args),
             Command::Mcp => {
                 mcp::serve_stdio(&mut store)?;
                 Ok(String::new())
@@ -348,9 +380,43 @@ impl Cli {
         }
     }
 
+    /// Approval is what makes evidence trustworthy, so it needs a terminal and
+    /// a typed confirmation. Agents driving the CLI through pipes can't do it.
+    fn run_approve(&self, store: &mut Store, args: &ApproveArgs) -> Result<String> {
+        if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            return Err(SpecError::InvalidInput(
+                "approve must be run by a person in an interactive terminal".to_string(),
+            ));
+        }
+        let spec = store.get_spec(&args.spec_id)?;
+        let mut acs = store.list_active_acs(&spec.id)?;
+        set_contract_entries(&mut acs, &args.ac_cmd, &args.ac_watch)?;
+        validate_contract(&spec, &acs)?;
+
+        eprintln!("{}", render_contract(&spec, &acs, &self.workspace));
+        eprint!("Passing these commands will count as proof. Type the spec id to approve: ");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim() != spec.id {
+            return Err(SpecError::InvalidInput("not approved".to_string()));
+        }
+
+        approve(store, &spec, &acs)?;
+        let spec = store.get_spec(&spec.id)?;
+        if self.json {
+            Ok(serde_json::to_string_pretty(&spec)?)
+        } else {
+            Ok(format!("@approve {} criteria={}", spec.id, acs.len()))
+        }
+    }
+
     fn run_verify(&self, store: &mut Store, args: &VerifyArgs) -> Result<String> {
         let phase: CheckPhase = args.phase.parse()?;
-        let executor: CheckExecutor = args.executor.parse()?;
+        let executor = args
+            .executor
+            .as_deref()
+            .map(str::parse::<CheckExecutor>)
+            .transpose()?;
         let request = VerifyRequest {
             spec_id: args.spec.clone(),
             ac_ref: args.ac.clone(),
@@ -364,14 +430,15 @@ impl Cli {
             Ok(serde_json::to_string_pretty(&outcome)?)
         } else {
             Ok(format!(
-                "@verify {} {} phase={} passed={} exit={} duration_ms={} regression={}",
+                "@verify {} {} phase={} passed={} exit={} duration_ms={} regression={} executor={}",
                 outcome.check.id,
                 outcome.ac_code.as_deref().unwrap_or("-"),
                 outcome.check.phase,
                 outcome.check.passed,
                 outcome.check.exit_code,
                 outcome.check.duration_ms,
-                outcome.regression.as_str()
+                outcome.regression.as_str(),
+                outcome.check.executor
             ))
         }
     }
@@ -392,7 +459,7 @@ impl Cli {
             {
                 fs::create_dir_all(parent)?;
             }
-            Store::open(db)
+            Store::open(db)?.with_workspace(&self.workspace)
         } else {
             Store::open_workspace(&self.workspace)
         }
@@ -435,6 +502,7 @@ impl Cli {
                 None,
             ));
         }
+        set_contract_entries(&mut acceptance, &args.ac_cmd, &args.ac_watch)?;
 
         store.create_spec_with_children(&spec, &constraints, &acceptance)?;
         let constraints = store.list_active_constraints(&spec.id)?;
@@ -824,8 +892,18 @@ mod tests {
             "active",
             "--ac",
             "AC-1:File exists",
+            "--ac-cmd",
+            "AC-1:test -f ok.txt",
+            "--ac-watch",
+            "AC-1:ok.txt",
         ]);
         init.execute().unwrap();
+        {
+            let mut store = Store::open(&db).unwrap();
+            let spec = store.get_spec("spec-v").unwrap();
+            let acs = store.list_active_acs("spec-v").unwrap();
+            approve(&mut store, &spec, &acs).unwrap();
+        }
 
         let baseline = parse(&[
             "--db",
