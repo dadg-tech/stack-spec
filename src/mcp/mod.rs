@@ -8,7 +8,7 @@ use crate::db::Store;
 use crate::error::Result;
 use crate::ir::{dead_end_line, decision_line, render_compact};
 use crate::model::{
-    AcceptanceCriterion, Constraint, ConstraintKind, DeadEnd, Decision, Spec, SpecStatus,
+    AcceptanceCriterion, Constraint, DeadEnd, Decision, Spec, SpecStatus,
 };
 use crate::query;
 use crate::verify::approval::set_contract_entries;
@@ -324,16 +324,10 @@ fn tool_spec_init(
 
     let mut constraints = Vec::new();
     for raw in str_array(args, "guards")? {
-        let (kind_text, statement) = raw.split_once(':').ok_or_else(|| {
-            ToolError::Params(format!(
-                "invalid params: invalid guard value {raw:?}; expected KIND:STATEMENT"
-            ))
-        })?;
-        let kind = kind_text
-            .trim()
-            .parse::<ConstraintKind>()
-            .map_err(|err| ToolError::Params(format!("invalid params: {err}")))?;
-        constraints.push(Constraint::new(&spec.id, kind, statement.trim(), 10));
+        constraints.push(
+            Constraint::parse(&spec.id, &raw)
+                .map_err(|err| ToolError::Params(format!("invalid params: {err}")))?,
+        );
     }
     let mut acceptance = Vec::new();
     for raw in str_array(args, "acs")? {
@@ -469,7 +463,7 @@ fn tool_definitions() -> Vec<Value> {
                     "guards": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Guard strings in KIND:STATEMENT format"
+                        "description": "Guards as KIND:STATEMENT, or KIND@GLOB[,GLOB]:STATEMENT to apply only to matching paths"
                     },
                     "acs": {
                         "type": "array",

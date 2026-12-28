@@ -252,6 +252,40 @@ impl Constraint {
             created_at: now,
         }
     }
+
+    /// Parse `KIND:STATEMENT` or `KIND@GLOB[,GLOB...]:STATEMENT`. Commas
+    /// inside `{a,b}` belong to the glob.
+    pub fn parse(spec_id: &str, raw: &str) -> Result<Self> {
+        let (head, statement) = raw.split_once(':').ok_or_else(|| {
+            SpecError::InvalidInput(format!(
+                "invalid guard value {raw:?}; expected KIND:STATEMENT or KIND@GLOB:STATEMENT"
+            ))
+        })?;
+        let (kind, globs) = match head.split_once('@') {
+            Some((kind, globs)) => (kind, Some(globs)),
+            None => (head, None),
+        };
+        let mut constraint = Self::new(spec_id, kind.trim().parse()?, statement.trim(), 10);
+        if let Some(globs) = globs {
+            let mut depth = 0usize;
+            constraint.scope_globs = globs
+                .split(|ch| {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    ch == ',' && depth == 0
+                })
+                .map(|glob| glob.trim().to_string())
+                .collect();
+            if constraint.scope_globs.iter().any(String::is_empty) {
+                return Err(SpecError::InvalidInput(format!("empty glob in guard {raw:?}")));
+            }
+            crate::scope::compile_globs(&constraint.scope_globs)?;
+        }
+        Ok(constraint)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -493,4 +527,24 @@ pub struct FtsHit {
     pub title: String,
     pub snippet: String,
     pub rank: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constraint_parse_reads_optional_globs() {
+        let plain = Constraint::parse("s", "unwanted: Never delete: ever").unwrap();
+        assert_eq!(plain.statement, "Never delete: ever");
+        assert!(plain.scope_globs.is_empty());
+
+        let scoped = Constraint::parse("s", "unwanted@src/{a,b}/**, docs/**:No").unwrap();
+        assert_eq!(scoped.kind, ConstraintKind::Unwanted);
+        assert_eq!(scoped.scope_globs, vec!["src/{a,b}/**", "docs/**"]);
+
+        for bad in ["no-colon", "nonsense:x", "unwanted@:x", "unwanted@a,:x", "unwanted@{a:x"] {
+            assert!(Constraint::parse("s", bad).is_err(), "{bad}");
+        }
+    }
 }

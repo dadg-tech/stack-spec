@@ -3,10 +3,11 @@
 use crate::db::Store;
 use crate::error::{Result, SpecError};
 use crate::export;
+use crate::hook;
 use crate::ir::{dead_end_line, decision_line, render_bench_text, render_compact, run_benchmark};
 use crate::mcp;
 use crate::model::{
-    AcceptanceCriterion, CheckExecutor, CheckPhase, Constraint, ConstraintKind, DeadEnd, Decision,
+    AcceptanceCriterion, CheckExecutor, CheckPhase, Constraint, DeadEnd, Decision,
     Spec, SpecStatus,
 };
 use crate::query;
@@ -17,7 +18,7 @@ use crate::verify::{self, VerifyRequest};
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{IsTerminal as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -64,6 +65,9 @@ pub enum Command {
     Close(CloseArgs),
     /// Approve a spec's verification commands (interactive; run by a person)
     Approve(ApproveArgs),
+    /// Claude Code PreToolUse hook: reads the call from stdin and reports
+    /// dead ends and guards for the file
+    Hook,
     /// Serve the embedded MCP server over stdio
     Mcp,
     /// Export a spec as Markdown for local-kb promotion
@@ -169,6 +173,7 @@ pub struct InitArgs {
     pub kb: Vec<String>,
     #[arg(long = "symbol", num_args = 1..)]
     pub symbol: Vec<String>,
+    /// Rule as KIND:STATEMENT, or KIND@GLOB[,GLOB]:STATEMENT to limit it to paths
     #[arg(long = "guard", num_args = 1..)]
     pub guard: Vec<String>,
     #[arg(long = "ac", num_args = 1..)]
@@ -270,6 +275,12 @@ impl Cli {
         if matches!(self.command, Command::Bench) {
             return self.bench_output();
         }
+        // The hook must not create a database, so it opens its own.
+        if matches!(self.command, Command::Hook) {
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input)?;
+            return hook::run(&input, &self.workspace, self.db.as_deref());
+        }
         let mut store = self.open_store()?;
         match &self.command {
             Command::Init(args) => self.run_init(&mut store, args),
@@ -318,7 +329,7 @@ impl Cli {
                     Ok(projection.rendered)
                 }
             }
-            Command::Bench => self.bench_output(),
+            Command::Bench | Command::Hook => unreachable!("handled before opening the store"),
             Command::Verify(args) => self.run_verify(&mut store, args),
             Command::Audit(args) => {
                 let card = verify::audit(
@@ -491,13 +502,7 @@ impl Cli {
         // Parse and validate every child argument before touching SQLite.
         let mut constraints = Vec::with_capacity(args.guard.len());
         for raw in &args.guard {
-            let (kind_text, statement) = raw.split_once(':').ok_or_else(|| {
-                SpecError::InvalidInput(format!(
-                    "invalid --guard value {raw:?}; expected KIND:STATEMENT"
-                ))
-            })?;
-            let kind: ConstraintKind = kind_text.trim().parse()?;
-            constraints.push(Constraint::new(&spec.id, kind, statement.trim(), 10));
+            constraints.push(Constraint::parse(&spec.id, raw)?);
         }
         let mut acceptance = Vec::with_capacity(args.ac.len());
         for raw in &args.ac {

@@ -96,28 +96,39 @@ pub(crate) fn canonical_workspace_str(workspace: &Path) -> Result<String> {
     Ok(utf8(&canonicalize_workspace(workspace))?.to_string())
 }
 
-/// The repository's common directory and the workspace's path within the tree,
-/// or `None` outside a work tree or without Git.
-fn git_identity(workspace: &Path) -> Option<(PathBuf, String)> {
+fn git_rev_parse(dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
-        .current_dir(workspace)
-        // Git hooks export these, and they would override the workspace.
+        .current_dir(dir)
+        // Git hooks export these, and they would override the directory.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_PREFIX")
-        .args(["rev-parse", "--git-common-dir", "--show-prefix"])
+        .arg("rev-parse")
+        .args(args)
         .output()
         .ok()
         .filter(|output| output.status.success())?;
-    let text = String::from_utf8(output.stdout).ok()?;
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Root of the Git checkout containing `dir`.
+pub(crate) fn checkout_root(dir: &Path) -> Option<PathBuf> {
+    let text = git_rev_parse(dir, &["--show-toplevel"])?;
+    fs::canonicalize(text.trim_end_matches(['\r', '\n'])).ok()
+}
+
+/// The repository's common directory and the workspace's path within the tree,
+/// or `None` outside a work tree or without Git.
+fn git_identity(workspace: &Path) -> Option<(PathBuf, String)> {
+    let text = git_rev_parse(workspace, &["--git-common-dir", "--show-prefix"])?;
     let mut lines = text.lines();
     // The common directory may be relative to the workspace.
     let common_dir = fs::canonicalize(workspace.join(lines.next()?)).ok()?;
     Some((common_dir, lines.next().unwrap_or_default().to_string()))
 }
 
-fn canonicalize_workspace(workspace: &Path) -> PathBuf {
+pub(crate) fn canonicalize_workspace(workspace: &Path) -> PathBuf {
     if let Ok(canonical) = fs::canonicalize(workspace) {
         return canonical;
     }
