@@ -79,7 +79,9 @@ pub fn run(input: &str, workspace: &Path, db: Option<&Path>) -> Result<String> {
 }
 
 /// Find the workspace a file belongs to and its path inside it. A session can
-/// edit files in another worktree, in which case that worktree wins.
+/// edit files in another checkout, in which case that checkout wins. In a
+/// worktree of the same repository, a subproject workspace maps to the same
+/// subproject there.
 fn locate(file: &Path, workspace: &Path) -> Option<(PathBuf, String)> {
     let file = paths::canonicalize_workspace(&workspace.join(file));
     let workspace = paths::canonicalize_workspace(workspace);
@@ -89,7 +91,15 @@ fn locate(file: &Path, workspace: &Path) -> Option<(PathBuf, String)> {
         .find(|dir| dir.is_dir())
         .and_then(paths::checkout_root);
     let workspace = match file_root {
-        Some(root) if paths::checkout_root(&workspace).as_ref() != Some(&root) => root,
+        Some(root) if paths::checkout_root(&workspace).as_ref() != Some(&root) => {
+            match (paths::git_identity(&workspace), paths::git_identity(&root)) {
+                (Some((ours, prefix)), Some((theirs, _))) if ours == theirs => {
+                    // Collecting drops the prefix's trailing slash.
+                    root.join(prefix).components().collect()
+                }
+                _ => root,
+            }
+        }
         _ => workspace,
     };
     let relative = file.strip_prefix(&workspace).ok()?.to_str()?.to_string();
@@ -101,6 +111,7 @@ mod tests {
     use super::*;
     use crate::model::{Constraint, DeadEnd, Spec, SpecStatus};
     use std::fs;
+    use std::process::Command;
     use tempfile::tempdir;
 
     fn call(session: &str, file: &Path) -> String {
@@ -110,6 +121,43 @@ mod tests {
             "tool_input": { "file_path": file }
         })
         .to_string()
+    }
+
+    #[test]
+    fn locates_files_in_other_worktrees_and_repositories() {
+        let dir = tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let (repo, worktree, other) = (root.join("repo"), root.join("task"), root.join("other"));
+        for path in [&repo, &other] {
+            fs::create_dir_all(path.join("pkg/src")).unwrap();
+            fs::write(path.join("pkg/src/a.rs"), "a").unwrap();
+        }
+        let git = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+        };
+        git(&other, &["init", "-q"]);
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &[
+            "-c", "user.name=t", "-c", "user.email=t@example.com",
+            "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init",
+        ]);
+        git(&repo, &["worktree", "add", "-q", worktree.to_str().unwrap()]);
+
+        let at = |workspace: PathBuf, relative: &str| Some((workspace, relative.to_string()));
+        let pkg = repo.join("pkg");
+        let file = worktree.join("pkg/src/a.rs");
+        assert_eq!(locate(&file, &repo), at(worktree.clone(), "pkg/src/a.rs"));
+        assert_eq!(locate(&file, &pkg), at(worktree.join("pkg"), "src/a.rs"));
+        assert_eq!(
+            paths::workspace_db_path(&worktree.join("pkg")).unwrap(),
+            paths::workspace_db_path(&pkg).unwrap()
+        );
+        // Outside the subproject there is nothing to report, as in one checkout.
+        assert_eq!(locate(&worktree.join("top.rs"), &pkg), None);
+        // An unrelated repository doesn't inherit the subproject.
+        assert_eq!(locate(&other.join("pkg/src/a.rs"), &pkg), at(other, "pkg/src/a.rs"));
     }
 
     #[test]

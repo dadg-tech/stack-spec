@@ -120,7 +120,7 @@ pub(crate) fn checkout_root(dir: &Path) -> Option<PathBuf> {
 
 /// The repository's common directory and the workspace's path within the tree,
 /// or `None` outside a work tree or without Git.
-fn git_identity(workspace: &Path) -> Option<(PathBuf, String)> {
+pub(crate) fn git_identity(workspace: &Path) -> Option<(PathBuf, String)> {
     let text = git_rev_parse(workspace, &["--git-common-dir", "--show-prefix"])?;
     let mut lines = text.lines();
     // The common directory may be relative to the workspace.

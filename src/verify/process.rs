@@ -69,6 +69,15 @@ fn kill_tree(child: &mut Child) {
             .stderr(Stdio::null())
             .status();
     }
+    #[cfg(windows)]
+    {
+        // Must run while the shell is alive, or its children can't be found.
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let _ = child.kill();
 }
 
@@ -144,6 +153,24 @@ pub(super) fn run_command(
         stdout_excerpt: excerpt(&output[0]),
         stderr_excerpt: excerpt(&output[1]),
     })
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn timeout_kills_grandchildren() {
+        let run = run_command(
+            "echo partial& ping -n 60 127.0.0.1",
+            Path::new("."),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(run.exit_code, TIMEOUT_EXIT_CODE);
+        // Output only arrives once every process holding the pipe is gone.
+        assert!(run.stdout_excerpt.contains("partial"), "{}", run.stdout_excerpt);
+    }
 }
 
 #[cfg(all(test, unix))]
