@@ -1,0 +1,467 @@
+use crate::error::{Result, SpecError};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Current Unix timestamp in whole seconds.
+pub fn now_unix() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        Err(_) => 0,
+    }
+}
+
+/// Generate a short, process-unique identifier with the given prefix.
+pub fn new_id(prefix: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&pid.to_le_bytes());
+    hasher.update(&seq.to_le_bytes());
+    let hash = hasher.finalize();
+    let short: String = hash.to_hex().chars().take(16).collect();
+    format!("{prefix}-{short}")
+}
+
+macro_rules! string_enum {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),+
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = SpecError;
+
+            fn from_str(input: &str) -> Result<Self> {
+                match input {
+                    $($text => Ok(Self::$variant),)+
+                    other => Err(SpecError::InvalidInput(format!(
+                        "invalid {} value: {other}",
+                        stringify!($name)
+                    ))),
+                }
+            }
+        }
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecStatus {
+    Draft,
+    Active,
+    Closed,
+    Archived,
+}
+
+string_enum!(SpecStatus {
+    Draft => "draft",
+    Active => "active",
+    Closed => "closed",
+    Archived => "archived",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintKind {
+    Ubiquitous,
+    EventDriven,
+    StateDriven,
+    Unwanted,
+    Optional,
+}
+
+string_enum!(ConstraintKind {
+    Ubiquitous => "ubiquitous",
+    EventDriven => "event_driven",
+    StateDriven => "state_driven",
+    Unwanted => "unwanted",
+    Optional => "optional",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcStatus {
+    Pending,
+    Passing,
+    Failing,
+    Stale,
+    Waived,
+}
+
+string_enum!(AcStatus {
+    Pending => "pending",
+    Passing => "passing",
+    Failing => "failing",
+    Stale => "stale",
+    Waived => "waived",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckPhase {
+    Baseline,
+    After,
+    Review,
+}
+
+string_enum!(CheckPhase {
+    Baseline => "baseline",
+    After => "after",
+    Review => "review",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckExecutor {
+    Harness,
+    Ci,
+    AgentReported,
+}
+
+string_enum!(CheckExecutor {
+    Harness => "harness",
+    Ci => "ci",
+    AgentReported => "agent_reported",
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Supersedes,
+    DependsOn,
+    Blocks,
+    Verifies,
+    DerivedFrom,
+    RelatedTo,
+}
+
+string_enum!(EdgeKind {
+    Supersedes => "supersedes",
+    DependsOn => "depends_on",
+    Blocks => "blocks",
+    Verifies => "verifies",
+    DerivedFrom => "derived_from",
+    RelatedTo => "related_to",
+});
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spec {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    pub status: SpecStatus,
+    pub scope_allow: Vec<String>,
+    pub scope_modify: Vec<String>,
+    pub scope_forbid: Vec<String>,
+    pub kb_refs: Vec<String>,
+    pub symbol_refs: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl Spec {
+    pub fn new(title: impl Into<String>, goal: impl Into<String>) -> Self {
+        let now = now_unix();
+        Self {
+            id: new_id("spec"),
+            title: title.into(),
+            goal: goal.into(),
+            status: SpecStatus::Draft,
+            scope_allow: Vec::new(),
+            scope_modify: Vec::new(),
+            scope_forbid: Vec::new(),
+            kb_refs: Vec::new(),
+            symbol_refs: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Constraint {
+    pub id: String,
+    pub spec_id: String,
+    pub kind: ConstraintKind,
+    pub statement: String,
+    pub scope_globs: Vec<String>,
+    pub priority: i32,
+    pub t_valid: i64,
+    pub t_invalid: Option<i64>,
+    pub created_at: i64,
+}
+
+impl Constraint {
+    pub fn new(
+        spec_id: impl Into<String>,
+        kind: ConstraintKind,
+        statement: impl Into<String>,
+        priority: i32,
+    ) -> Self {
+        let now = now_unix();
+        Self {
+            id: new_id("con"),
+            spec_id: spec_id.into(),
+            kind,
+            statement: statement.into(),
+            scope_globs: Vec::new(),
+            priority,
+            t_valid: now,
+            t_invalid: None,
+            created_at: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcceptanceCriterion {
+    pub id: String,
+    pub spec_id: String,
+    pub code: String,
+    pub description: String,
+    pub verification_cmd: Option<String>,
+    pub status: AcStatus,
+    pub t_valid: i64,
+    pub t_invalid: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl AcceptanceCriterion {
+    pub fn new(
+        spec_id: impl Into<String>,
+        code: impl Into<String>,
+        description: impl Into<String>,
+        verification_cmd: Option<String>,
+    ) -> Self {
+        let now = now_unix();
+        Self {
+            id: new_id("ac"),
+            spec_id: spec_id.into(),
+            code: code.into(),
+            description: description.into(),
+            verification_cmd,
+            status: AcStatus::Pending,
+            t_valid: now,
+            t_invalid: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Check {
+    pub id: String,
+    pub spec_id: String,
+    pub ac_id: Option<String>,
+    pub phase: CheckPhase,
+    pub command: String,
+    pub exit_code: i32,
+    pub passed: bool,
+    pub duration_ms: i64,
+    pub input_digest: String,
+    pub watched_paths: Vec<String>,
+    pub executor: CheckExecutor,
+    pub stale: bool,
+    pub stdout_excerpt: String,
+    pub stderr_excerpt: String,
+    pub timestamp: i64,
+}
+
+impl Check {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        spec_id: impl Into<String>,
+        phase: CheckPhase,
+        command: impl Into<String>,
+        exit_code: i32,
+        passed: bool,
+        duration_ms: i64,
+        input_digest: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: new_id("chk"),
+            spec_id: spec_id.into(),
+            ac_id: None,
+            phase,
+            command: command.into(),
+            exit_code,
+            passed,
+            duration_ms,
+            input_digest: input_digest.into(),
+            watched_paths: Vec::new(),
+            executor: CheckExecutor::Harness,
+            stale: false,
+            stdout_excerpt: String::new(),
+            stderr_excerpt: String::new(),
+            timestamp: now_unix(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Decision {
+    pub id: String,
+    pub spec_id: String,
+    pub title: String,
+    pub rationale: String,
+    pub alternatives_rejected: Vec<String>,
+    pub kb_refs: Vec<String>,
+    pub symbol_refs: Vec<String>,
+    pub t_valid: i64,
+    pub t_invalid: Option<i64>,
+    pub created_at: i64,
+}
+
+impl Decision {
+    pub fn new(
+        spec_id: impl Into<String>,
+        title: impl Into<String>,
+        rationale: impl Into<String>,
+    ) -> Self {
+        let now = now_unix();
+        Self {
+            id: new_id("dec"),
+            spec_id: spec_id.into(),
+            title: title.into(),
+            rationale: rationale.into(),
+            alternatives_rejected: Vec::new(),
+            kb_refs: Vec::new(),
+            symbol_refs: Vec::new(),
+            t_valid: now,
+            t_invalid: None,
+            created_at: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeadEnd {
+    pub id: String,
+    pub spec_id: String,
+    pub hypothesis: String,
+    pub failure_signal: String,
+    pub constraint_discovered: String,
+    pub scope_globs: Vec<String>,
+    pub evidence_check_id: Option<String>,
+    pub t_valid: i64,
+    pub t_invalid: Option<i64>,
+    pub created_at: i64,
+}
+
+impl DeadEnd {
+    pub fn new(
+        spec_id: impl Into<String>,
+        hypothesis: impl Into<String>,
+        failure_signal: impl Into<String>,
+        constraint_discovered: impl Into<String>,
+    ) -> Self {
+        let now = now_unix();
+        Self {
+            id: new_id("de"),
+            spec_id: spec_id.into(),
+            hypothesis: hypothesis.into(),
+            failure_signal: failure_signal.into(),
+            constraint_discovered: constraint_discovered.into(),
+            scope_globs: Vec::new(),
+            evidence_check_id: None,
+            t_valid: now,
+            t_invalid: None,
+            created_at: now,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Edge {
+    pub id: String,
+    pub spec_id: String,
+    pub from_id: String,
+    pub to_id: String,
+    pub kind: EdgeKind,
+    pub created_at: i64,
+}
+
+impl Edge {
+    pub fn new(
+        spec_id: impl Into<String>,
+        from_id: impl Into<String>,
+        to_id: impl Into<String>,
+        kind: EdgeKind,
+    ) -> Self {
+        Self {
+            id: new_id("edge"),
+            spec_id: spec_id.into(),
+            from_id: from_id.into(),
+            to_id: to_id.into(),
+            kind,
+            created_at: now_unix(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Completion {
+    pub id: String,
+    pub spec_id: String,
+    pub summary: String,
+    pub base_sha: Option<String>,
+    pub head_sha: Option<String>,
+    pub pass_rate: f64,
+    pub ac_coverage_pct: f64,
+    pub scope_adherence_pct: Option<f64>,
+    pub created_at: i64,
+}
+
+impl Completion {
+    pub fn new(
+        spec_id: impl Into<String>,
+        summary: impl Into<String>,
+        pass_rate: f64,
+        ac_coverage_pct: f64,
+    ) -> Self {
+        Self {
+            id: new_id("cmp"),
+            spec_id: spec_id.into(),
+            summary: summary.into(),
+            base_sha: None,
+            head_sha: None,
+            pass_rate,
+            ac_coverage_pct,
+            scope_adherence_pct: None,
+            created_at: now_unix(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FtsHit {
+    pub entity_type: String,
+    pub entity_id: String,
+    pub spec_id: String,
+    pub title: String,
+    pub snippet: String,
+    pub rank: f64,
+}
