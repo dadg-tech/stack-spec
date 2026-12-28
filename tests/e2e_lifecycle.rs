@@ -43,6 +43,13 @@ fn run_ok(workspace: &Path, db: &Path, args: &[&str]) -> String {
     stdout(&output)
 }
 
+/// Audits exit with 2 when the verdict is FAIL and still print the card.
+fn audit_fails(workspace: &Path, db: &Path, args: &[&str]) -> String {
+    let output = run_cli(workspace, db, args);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    stdout(&output)
+}
+
 fn git(workspace: &Path, args: &[&str]) {
     let output = Command::new("git")
         .arg("-C")
@@ -59,11 +66,11 @@ fn git(workspace: &Path, args: &[&str]) {
 }
 
 /// Stand in for the interactive `approve` prompt, which tests can't answer.
-fn approve_as_person(db: &Path, spec_id: &str) {
+fn approve_as_person(workspace: &Path, db: &Path, spec_id: &str) {
     let mut store = Store::open(db).unwrap();
     let spec = store.get_spec(spec_id).unwrap();
     let acs = store.list_active_acs(spec_id).unwrap();
-    approve(&mut store, &spec, &acs).unwrap();
+    approve(&mut store, &spec, &acs, workspace).unwrap();
 }
 
 fn commit_all(workspace: &Path) {
@@ -108,7 +115,7 @@ fn agent_cannot_prove_a_criterion_with_its_own_command() {
     assert!(run_ok(&workspace, &db, &cheat).contains("executor=agent_reported"));
     assert!(refused_close().contains("@exception unapproved"));
 
-    approve_as_person(&db, "s");
+    approve_as_person(&workspace, &db, "s");
     run_ok(&workspace, &db, &cheat);
     let mut claimed = cheat.to_vec();
     claimed.extend(["--executor", "harness"]);
@@ -125,6 +132,39 @@ fn agent_cannot_prove_a_criterion_with_its_own_command() {
     let closed = run_ok(&workspace, &db, &["close", "s", "--summary", "done"]);
     assert!(closed.contains("completed=true"));
     assert!(!closed.contains("forced") && !closed.contains("@warning"), "{closed}");
+}
+
+#[test]
+fn committing_does_not_hide_out_of_scope_changes() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "one").unwrap();
+    git(&repo, &["init", "-q"]);
+    commit_all(&repo);
+    let db = temp.path().join("specs.sqlite");
+    run_ok(
+        &repo,
+        &db,
+        &[
+            "init", "--id", "s", "--title", "t", "--goal", "g", "--status", "active",
+            "--allow", "src/**", "--ac", "AC-1:Builds", "--ac-cmd", "AC-1:true",
+            "--ac-watch", "AC-1:src",
+        ],
+    );
+    approve_as_person(&repo, &db, "s");
+    fs::write(repo.join("secrets.txt"), "oops").unwrap();
+    commit_all(&repo);
+    run_ok(&repo, &db, &["verify", "--spec", "s", "--ac", "AC-1"]);
+
+    let card = audit_fails(&repo, &db, &["audit", "s"]);
+    assert!(card.contains("@exception out_of_scope secrets.txt"), "{card}");
+    // Approving again keeps the original base.
+    approve_as_person(&repo, &db, "s");
+    audit_fails(&repo, &db, &["audit", "s"]);
+    // Moving the base by hand is possible but visible.
+    let moved = run_ok(&repo, &db, &["audit", "s", "--base", "HEAD"]);
+    assert!(moved.contains("@warning scope checked against an overridden base"), "{moved}");
 }
 
 #[test]
@@ -170,13 +210,13 @@ fn worktrees_share_knowledge_but_not_evidence() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "sqlite"))
         .collect();
     assert_eq!(dbs.len(), 1);
-    approve_as_person(&dbs[0], "s");
+    approve_as_person(&worktree, &dbs[0], "s");
 
     fs::write(worktree.join("src/lib.rs"), "two").unwrap();
     run(&worktree, &["verify", "--spec", "s", "--ac", "AC-1"]);
 
     // The main checkout sees the spec and approval, but has proven nothing.
-    let main_audit = run(&repo, &["audit", "s"]);
+    let main_audit = audit_fails(&repo, &dbs[0], &["audit", "s"]);
     assert!(main_audit.contains("@exception unproven AC-1"), "{main_audit}");
     assert!(!main_audit.contains("unapproved"), "{main_audit}");
     assert!(run(&repo, &["trace", "s"]).contains("@ac AC-1 [pending]"));
@@ -271,7 +311,7 @@ fn full_cli_lifecycle_in_git_workspace() {
             "AC-1:src/lib.rs",
         ],
     );
-    approve_as_person(&db, "spec-e2e");
+    approve_as_person(&workspace, &db, "spec-e2e");
     assert!(init_out.contains("@spec spec-e2e [active]"));
     assert!(init_out.contains("@guard"));
     assert!(init_out.contains("@ac AC-1"));
@@ -403,7 +443,7 @@ fn full_cli_lifecycle_in_git_workspace() {
         "pub fn add(a: i32, b: i32) -> i32 { a + b }\n// fts5 + cache\n",
     )
     .unwrap();
-    let stale_audit = run_ok(&workspace, &db, &["audit", "spec-e2e"]);
+    let stale_audit = audit_fails(&workspace, &db, &["audit", "spec-e2e"]);
     assert!(
         stale_audit.contains("@exception stale") && stale_audit.contains("stale"),
         "expected stale exception, got: {stale_audit}"

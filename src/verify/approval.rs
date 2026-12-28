@@ -9,6 +9,7 @@ use crate::db::Store;
 use crate::error::{Result, SpecError};
 use crate::model::{AcceptanceCriterion, Spec, SpecStatus};
 use crate::verify::digest::normalize_watched_paths;
+use crate::verify::git::head_sha;
 use serde_json::json;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -157,9 +158,19 @@ pub fn validate_contract(spec: &Spec, acs: &[AcceptanceCriterion]) -> Result<()>
 /// digest will not match and the spec stays unapproved.
 ///
 /// Callers are responsible for making sure a person made the decision.
-pub fn approve(store: &mut Store, spec: &Spec, acs: &[AcceptanceCriterion]) -> Result<()> {
+pub fn approve(
+    store: &mut Store,
+    spec: &Spec,
+    acs: &[AcceptanceCriterion],
+    workspace: &Path,
+) -> Result<()> {
     validate_contract(spec, acs)?;
-    store.approve_contract(&spec.id, acs, &contract_digest(spec, acs)?)
+    store.approve_contract(
+        &spec.id,
+        acs,
+        &contract_digest(spec, acs)?,
+        head_sha(workspace).as_deref(),
+    )
 }
 
 /// Escape control and invisible characters so stored text cannot rewrite what
@@ -201,6 +212,9 @@ pub fn render_contract(spec: &Spec, acs: &[AcceptanceCriterion], workspace: &Pat
             list(&spec.scope_forbid)
         }
     );
+    if let Some(base) = spec.base_sha.clone().or_else(|| head_sha(workspace)) {
+        let _ = writeln!(out, "Scope is audited for changes since commit {base}");
+    }
     for ac in acs {
         let _ = writeln!(out, "\n{}: {}", visible(&ac.code), visible(&ac.description));
         let _ = writeln!(
@@ -241,16 +255,16 @@ mod tests {
     #[test]
     fn approval_requires_criteria_commands_and_watched_paths() {
         let (mut store, spec) = seeded();
-        assert!(approve(&mut store, &spec, &[]).is_err());
+        assert!(approve(&mut store, &spec, &[], Path::new(".")).is_err());
 
         let mut acs = store.list_active_acs(&spec.id).unwrap();
-        assert!(approve(&mut store, &spec, &acs).is_err());
+        assert!(approve(&mut store, &spec, &acs, Path::new(".")).is_err());
         set_contract_entries(&mut acs, &entries(&["AC-1:cargo test a::b"]), &[]).unwrap();
         assert_eq!(acs[0].verification_cmd.as_deref(), Some("cargo test a::b"));
-        assert!(approve(&mut store, &spec, &acs).is_err());
+        assert!(approve(&mut store, &spec, &acs, Path::new(".")).is_err());
         set_contract_entries(&mut acs, &[], &entries(&["AC-1:./src/", "AC-1:Cargo.toml"])).unwrap();
         assert_eq!(acs[0].watched_paths, entries(&["Cargo.toml", "src"]));
-        approve(&mut store, &spec, &acs).unwrap();
+        approve(&mut store, &spec, &acs, Path::new(".")).unwrap();
 
         let spec = store.get_spec(&spec.id).unwrap();
         assert!(spec.approved_at.is_some());
@@ -262,7 +276,7 @@ mod tests {
         let (mut store, spec) = seeded();
         let mut acs = store.list_active_acs(&spec.id).unwrap();
         set_contract_entries(&mut acs, &entries(&["AC-1:x"]), &entries(&["AC-1:src"])).unwrap();
-        approve(&mut store, &spec, &acs).unwrap();
+        approve(&mut store, &spec, &acs, Path::new(".")).unwrap();
 
         store
             .add_ac(&AcceptanceCriterion::new(&spec.id, "AC-2", "Extra", None))

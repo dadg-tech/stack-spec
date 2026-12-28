@@ -12,6 +12,10 @@ pub enum SpecError {
     InvalidInput(String),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    /// The audit ran and its verdict is FAIL. Carries the rendered card, which
+    /// belongs on stdout.
+    #[error("{0}")]
+    AuditFailed(String),
     #[error("glob error: {0}")]
     Glob(#[from] globset::Error),
 }

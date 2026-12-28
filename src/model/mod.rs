@@ -192,6 +192,9 @@ pub struct Spec {
     pub approved_at: Option<i64>,
     /// Digest of the approved contract; see `verify::approval`.
     pub approved_digest: Option<String>,
+    /// Commit checked out at first approval. Audits compare against it, so
+    /// committing a change doesn't hide it.
+    pub base_sha: Option<String>,
 }
 
 impl Spec {
@@ -211,6 +214,7 @@ impl Spec {
             updated_at: now,
             approved_at: None,
             approved_digest: None,
+            base_sha: None,
         }
     }
 }

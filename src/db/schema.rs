@@ -1,17 +1,17 @@
 use crate::error::{Result, SpecError};
 use rusqlite::{Connection, TransactionBehavior};
 
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     match version {
-        0 | 1 => {
-            if version == 0 {
-                tx.execute_batch(SCHEMA_V1)?;
+        0..SCHEMA_VERSION => {
+            let steps = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
+            for step in steps.iter().skip(version as usize) {
+                tx.execute_batch(step)?;
             }
-            tx.execute_batch(SCHEMA_V2)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
             Ok(())
@@ -22,6 +22,10 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         ))),
     }
 }
+
+const SCHEMA_V3: &str = r#"
+ALTER TABLE specs ADD COLUMN base_sha TEXT;
+"#;
 
 /// Adds contract approval, per-checkout evidence, and forced closes. Version 1
 /// let callers label their own checks as trusted, so those labels are dropped

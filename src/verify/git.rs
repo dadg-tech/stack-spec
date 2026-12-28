@@ -62,6 +62,13 @@ fn parse_nul_paths(raw: Option<Vec<u8>>) -> Vec<String> {
         .collect()
 }
 
+/// Commit currently checked out in `workspace`, if any.
+pub fn head_sha(workspace: &Path) -> Option<String> {
+    git_output(workspace, &["rev-parse", "--verify", "HEAD"])
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// Inspect the workspace Git repository and evaluate changed files against the
 /// spec scope (`+` allow, `~` modify, `!` forbid).
 pub fn inspect_git(workspace: &Path, spec: &Spec, base_ref: Option<&str>) -> Result<GitReport> {
@@ -75,9 +82,7 @@ pub fn inspect_git(workspace: &Path, spec: &Spec, base_ref: Option<&str>) -> Res
         return Ok(GitReport::unavailable());
     }
 
-    let head_sha = git_output(workspace, &["rev-parse", "HEAD"])
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let head_sha = head_sha(workspace);
     let base_sha = match base_ref {
         Some(reference) => {
             let commit_spec = format!("{reference}^{{commit}}");

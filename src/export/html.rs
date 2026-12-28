@@ -633,7 +633,7 @@ mod tests {
         let spec = store.get_spec(spec_id).unwrap();
         let acs = store.list_active_acs(spec_id).unwrap();
         let digest = verify::approval::contract_digest(&spec, &acs).unwrap();
-        store.approve_contract(spec_id, &acs, &digest).unwrap();
+        store.approve_contract(spec_id, &acs, &digest, None).unwrap();
     }
 
     fn seed_store(with_xss: bool) -> (Store, String) {
