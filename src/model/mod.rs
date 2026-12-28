@@ -145,6 +145,15 @@ string_enum!(CheckExecutor {
     AgentReported => "agent_reported",
 });
 
+impl CheckExecutor {
+    /// Trusted executors (`harness` and `ci`) produce evidence that may satisfy
+    /// an acceptance criterion or hide an earlier failure. `agent_reported`
+    /// evidence is informational only.
+    pub const fn is_trusted(self) -> bool {
+        matches!(self, Self::Harness | Self::Ci)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeKind {

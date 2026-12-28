@@ -8,44 +8,11 @@ use crate::ir::{
     scope_line, spec_line,
 };
 use crate::model::{
-    AcStatus, AcceptanceCriterion, Check, CheckPhase, Completion, Constraint, DeadEnd, Decision,
-    Edge, EdgeKind, FtsHit, Spec, SpecStatus,
+    AcStatus, AcceptanceCriterion, Check, CheckExecutor, CheckPhase, Completion, Constraint,
+    DeadEnd, Decision, Edge, EdgeKind, FtsHit, Spec, SpecStatus,
 };
-use globset::Glob;
+use crate::scope::glob_matches_paths;
 use serde::{Deserialize, Serialize};
-
-fn normalize_path(path: &str) -> String {
-    let replaced = path.replace('\\', "/");
-    let mut trimmed = replaced.as_str();
-    while let Some(rest) = trimmed.strip_prefix("./") {
-        trimmed = rest;
-    }
-    trimmed.trim_matches('/').to_string()
-}
-
-fn glob_matches_paths(globs: &[String], paths: &[String]) -> Result<bool> {
-    // Compile and validate every pattern before matching so a malformed later
-    // glob still surfaces `SpecError::Glob` even when an earlier glob matches.
-    let matchers = globs
-        .iter()
-        .map(|glob| Ok(Glob::new(&normalize_path(glob))?.compile_matcher()))
-        .collect::<Result<Vec<_>>>()?;
-    if matchers.is_empty() {
-        return Ok(true);
-    }
-    if paths.is_empty() {
-        return Ok(true);
-    }
-    let normalized_paths: Vec<String> = paths.iter().map(|path| normalize_path(path)).collect();
-    for matcher in matchers {
-        for path in &normalized_paths {
-            if matcher.is_match(path) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
 
 // ---------------------------------------------------------------------------
 // guardrails
@@ -217,17 +184,39 @@ pub fn trace(store: &Store, spec_id: &str, max_tokens: Option<usize>) -> Result<
             .rev()
             .find(|check| check.phase == CheckPhase::Baseline)
             .cloned();
-        let latest_after = ac_checks
-            .iter()
-            .rev()
-            .find(|check| check.phase == CheckPhase::After)
-            .cloned();
-        let state = evidence_state(ac, latest_after.as_ref());
+        // Trusted evidence always wins: agent-reported checks can never mask a
+        // failing or stale harness/ci check.
+        let latest_non_baseline = |trusted_only: bool| {
+            ac_checks
+                .iter()
+                .rev()
+                .find(|check| {
+                    matches!(check.phase, CheckPhase::After | CheckPhase::Review)
+                        && (!trusted_only || check.executor.is_trusted())
+                })
+                .cloned()
+        };
+        let latest_after = latest_non_baseline(true).or_else(|| latest_non_baseline(false));
+        let agent_reported_only = latest_after
+            .as_ref()
+            .map(|check| check.executor == CheckExecutor::AgentReported)
+            .unwrap_or(false);
+        let state = if agent_reported_only {
+            AcEvidenceState::Unproven
+        } else {
+            evidence_state(ac, latest_after.as_ref())
+        };
+        let note = if agent_reported_only {
+            ", note=agent_reported_only"
+        } else {
+            ""
+        };
         let summary = format!(
-            "{} (baseline={}, after={}, n={})",
+            "{} (baseline={}, after={}{}, n={})",
             state.as_str(),
             check_marker(latest_baseline.as_ref()),
             check_marker(latest_after.as_ref()),
+            note,
             ac_checks.len()
         );
         summaries.push((ac.id.clone(), summary));
@@ -1177,6 +1166,53 @@ mod tests {
                 .iter()
                 .any(|check| check.id == "chk-pass" || check.id == "chk-fail")
         );
+    }
+
+    #[test]
+    fn trace_prefers_trusted_evidence_over_agent_reported_passes() {
+        let (mut store, spec_id) = setup_store();
+        let ac = AcceptanceCriterion::new(&spec_id, "AC-1", "desc", Some("cargo test".to_string()));
+        let ac_id = ac.id.clone();
+        store.add_ac(&ac).unwrap();
+
+        let mut failing =
+            Check::new(&spec_id, CheckPhase::After, "cargo test", 1, false, 1, "d1");
+        failing.id = "chk-fail".to_string();
+        failing.ac_id = Some(ac_id.clone());
+        failing.executor = CheckExecutor::Harness;
+        failing.timestamp = 100;
+        store.record_check(&failing).unwrap();
+
+        let mut agent_pass =
+            Check::new(&spec_id, CheckPhase::After, "cargo test", 0, true, 1, "d2");
+        agent_pass.id = "chk-agent".to_string();
+        agent_pass.ac_id = Some(ac_id.clone());
+        agent_pass.executor = CheckExecutor::AgentReported;
+        agent_pass.timestamp = 200;
+        store.record_check(&agent_pass).unwrap();
+
+        let projection = trace(&store, &spec_id, None).unwrap();
+        let traced = &projection.acceptance[0];
+        assert_eq!(traced.latest_after.as_ref().map(|c| c.id.as_str()), Some("chk-fail"));
+        assert_eq!(traced.state, AcEvidenceState::Failing);
+        assert!(projection.rendered.contains("failing"));
+        assert!(!projection.rendered.contains("passing"));
+
+        // Agent-only evidence renders as unproven with a note.
+        let (mut store, spec_id) = setup_store();
+        let ac = AcceptanceCriterion::new(&spec_id, "AC-1", "desc", None);
+        let ac_id = ac.id.clone();
+        store.add_ac(&ac).unwrap();
+        let mut agent_only =
+            Check::new(&spec_id, CheckPhase::After, "cargo test", 0, true, 1, "d3");
+        agent_only.ac_id = Some(ac_id);
+        agent_only.executor = CheckExecutor::AgentReported;
+        store.record_check(&agent_only).unwrap();
+        let projection = trace(&store, &spec_id, None).unwrap();
+        assert_eq!(projection.acceptance[0].state, AcEvidenceState::Unproven);
+        assert!(projection.rendered.contains("unproven"));
+        assert!(projection.rendered.contains("note=agent_reported_only"));
+        assert!(!projection.rendered.contains("passing"));
     }
 
     #[test]
