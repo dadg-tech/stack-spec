@@ -4,9 +4,11 @@ use crate::db::Store;
 use crate::error::{Result, SpecError};
 use crate::ir::{dead_end_line, decision_line, render_bench_text, render_compact, run_benchmark};
 use crate::model::{
-    AcceptanceCriterion, Constraint, ConstraintKind, DeadEnd, Decision, Spec, SpecStatus,
+    AcceptanceCriterion, CheckExecutor, CheckPhase, Constraint, ConstraintKind, DeadEnd, Decision,
+    Spec, SpecStatus,
 };
 use crate::query;
+use crate::verify::{self, VerifyRequest};
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -46,6 +48,46 @@ pub enum Command {
     History(HistoryArgs),
     /// Compare compact IR token count against verbose Markdown/Spec Kit docs
     Bench,
+    /// Run a verification command, record it, and report regression delta
+    Verify(VerifyArgs),
+    /// Print an exceptions-first audit card for a spec
+    Audit(AuditArgs),
+    /// Audit and atomically close a spec with a completion record
+    Close(CloseArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
+    #[arg(long = "spec")]
+    pub spec: String,
+    #[arg(long = "cmd")]
+    pub cmd: String,
+    #[arg(long = "ac")]
+    pub ac: Option<String>,
+    #[arg(long = "phase", default_value = "after")]
+    pub phase: String,
+    #[arg(long = "executor", default_value = "harness")]
+    pub executor: String,
+    #[arg(long = "watch", num_args = 1..)]
+    pub watch: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AuditArgs {
+    #[arg(value_name = "SPEC_ID")]
+    pub spec_id: String,
+    #[arg(long = "base")]
+    pub base: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct CloseArgs {
+    #[arg(value_name = "SPEC_ID")]
+    pub spec_id: String,
+    #[arg(long = "summary")]
+    pub summary: String,
+    #[arg(long = "base")]
+    pub base: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -212,6 +254,62 @@ impl Cli {
                 }
             }
             Command::Bench => self.bench_output(),
+            Command::Verify(args) => self.run_verify(&mut store, args),
+            Command::Audit(args) => {
+                let card = verify::audit(
+                    &mut store,
+                    &args.spec_id,
+                    &self.workspace,
+                    args.base.as_deref(),
+                )?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&card)?)
+                } else {
+                    Ok(card.rendered)
+                }
+            }
+            Command::Close(args) => {
+                let result = verify::close(
+                    &mut store,
+                    &args.spec_id,
+                    &self.workspace,
+                    &args.summary,
+                    args.base.as_deref(),
+                )?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&result)?)
+                } else {
+                    Ok(verify::render_close_text(&result))
+                }
+            }
+        }
+    }
+
+    fn run_verify(&self, store: &mut Store, args: &VerifyArgs) -> Result<String> {
+        let phase: CheckPhase = args.phase.parse()?;
+        let executor: CheckExecutor = args.executor.parse()?;
+        let request = VerifyRequest {
+            spec_id: args.spec.clone(),
+            ac_ref: args.ac.clone(),
+            phase,
+            command: args.cmd.clone(),
+            watched_paths: args.watch.clone(),
+            executor,
+        };
+        let outcome = verify::verify(store, &self.workspace, &request)?;
+        if self.json {
+            Ok(serde_json::to_string_pretty(&outcome)?)
+        } else {
+            Ok(format!(
+                "@verify {} {} phase={} passed={} exit={} duration_ms={} regression={}",
+                outcome.check.id,
+                outcome.ac_code.as_deref().unwrap_or("-"),
+                outcome.check.phase,
+                outcome.check.passed,
+                outcome.check.exit_code,
+                outcome.check.duration_ms,
+                outcome.regression.as_str()
+            ))
         }
     }
 
@@ -582,6 +680,130 @@ mod tests {
         let out = bench.execute().unwrap();
         assert!(out.contains("compact_ir"));
         assert!(out.contains("savings"));
+    }
+
+    #[test]
+    fn verify_audit_and_close_commands_run_in_text_and_json() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path();
+        let ws = workspace.to_str().unwrap();
+        let db = workspace.join("cli-verify.sqlite");
+        let db_str = db.to_str().unwrap();
+
+        let init = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "init",
+            "--id",
+            "spec-v",
+            "--title",
+            "Verification",
+            "--goal",
+            "Track checks",
+            "--status",
+            "active",
+            "--ac",
+            "AC-1:File exists",
+        ]);
+        init.execute().unwrap();
+
+        let baseline = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "verify",
+            "--spec",
+            "spec-v",
+            "--ac",
+            "AC-1",
+            "--phase",
+            "baseline",
+            "--cmd",
+            "test -f ok.txt",
+            "--watch",
+            "ok.txt",
+        ]);
+        let out = baseline.execute().unwrap();
+        assert!(out.contains("regression=no_baseline"));
+        assert!(out.contains("passed=false"));
+
+        std::fs::write(workspace.join("ok.txt"), b"yes").unwrap();
+        let after = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "--json",
+            "verify",
+            "--spec",
+            "spec-v",
+            "--ac",
+            "AC-1",
+            "--phase",
+            "after",
+            "--executor",
+            "harness",
+            "--cmd",
+            "test -f ok.txt",
+            "--watch",
+            "ok.txt",
+        ]);
+        let out = after.execute().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["check"]["passed"], true);
+        assert_eq!(value["regression"], "fixed");
+        assert_eq!(value["ac_code"], "AC-1");
+
+        let audit = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "audit",
+            "spec-v",
+        ]);
+        let audit_out = audit.execute().unwrap();
+        assert!(audit_out.contains("@audit spec-v"));
+        assert!(audit_out.contains("pass_rate=100.00"));
+        assert!(audit_out.contains("ac_coverage=100.00"));
+
+        let audit_json = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "--json",
+            "audit",
+            "spec-v",
+        ]);
+        let audit_value: serde_json::Value =
+            serde_json::from_str(&audit_json.execute().unwrap()).unwrap();
+        assert_eq!(audit_value["pass_rate"], 100.0);
+        assert_eq!(audit_value["ac_coverage_pct"], 100.0);
+
+        let close = parse(&[
+            "--db",
+            db_str,
+            "--workspace",
+            ws,
+            "close",
+            "spec-v",
+            "--summary",
+            "All good",
+        ]);
+        let close_out = close.execute().unwrap();
+        assert!(close_out.contains("@close spec-v completed=true"));
+        assert!(close_out.contains("All good") || close_out.contains("@audit spec-v"));
+
+        let store = Store::open(&db).unwrap();
+        assert_eq!(
+            store.get_spec("spec-v").unwrap().status,
+            SpecStatus::Closed
+        );
+        assert_eq!(store.list_completions("spec-v").unwrap().len(), 1);
     }
 
     #[test]

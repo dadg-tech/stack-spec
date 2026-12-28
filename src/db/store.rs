@@ -1,8 +1,8 @@
 use crate::db::{paths, schema};
 use crate::error::{Result, SpecError};
 use crate::model::{
-    AcStatus, AcceptanceCriterion, Check, Completion, Constraint, DeadEnd, Decision, Edge,
-    EdgeKind, FtsHit, Spec, SpecStatus, new_id, now_unix,
+    AcStatus, AcceptanceCriterion, Check, CheckPhase, Completion, Constraint,
+    DeadEnd, Decision, Edge, EdgeKind, FtsHit, Spec, SpecStatus, new_id, now_unix,
 };
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
@@ -202,12 +202,7 @@ impl Store {
     }
 
     pub fn list_active_acs(&self, spec_id: &str) -> Result<Vec<AcceptanceCriterion>> {
-        self.query_acs(
-            &format!(
-                "SELECT {AC_COLUMNS} FROM acceptance_criteria WHERE spec_id = ?1 AND t_invalid IS NULL ORDER BY code ASC, id ASC"
-            ),
-            spec_id,
-        )
+        load_active_acs(&self.conn, spec_id)
     }
 
     pub fn list_all_acs(&self, spec_id: &str) -> Result<Vec<AcceptanceCriterion>> {
@@ -235,24 +230,38 @@ impl Store {
     }
 
     pub fn record_check(&mut self, check: &Check) -> Result<()> {
+        self.record_check_and_update_ac(check, None)
+    }
+
+    /// Insert a check and optionally update an acceptance criterion status in a
+    /// single `BEGIN IMMEDIATE` transaction so the ledger and AC status can
+    /// never commit one without the other.
+    pub fn record_check_and_update_ac(
+        &mut self,
+        check: &Check,
+        ac_status: Option<(&str, AcStatus)>,
+    ) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         insert_check(&tx, check)?;
+        if let Some((ac_id, status)) = ac_status {
+            let changed = tx.execute(
+                "UPDATE acceptance_criteria SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![status.as_str(), now_unix(), ac_id],
+            )?;
+            if changed == 0 {
+                return Err(SpecError::NotFound(format!(
+                    "acceptance criterion {ac_id}"
+                )));
+            }
+        }
         tx.commit()?;
         Ok(())
     }
 
     pub fn list_checks(&self, spec_id: &str) -> Result<Vec<Check>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {CHECK_COLUMNS} FROM checks WHERE spec_id = ?1 ORDER BY timestamp ASC, rowid ASC"
-        ))?;
-        let mut rows = stmt.query([spec_id])?;
-        let mut checks = Vec::new();
-        while let Some(row) = rows.next()? {
-            checks.push(row_to_check(row)?);
-        }
-        Ok(checks)
+        load_checks(&self.conn, spec_id)
     }
 
     pub fn mark_check_stale(&mut self, id: &str) -> Result<()> {
@@ -265,6 +274,57 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically mark checks stale and reconcile active AC statuses in one
+    /// `BEGIN IMMEDIATE` transaction. Any active AC whose latest trusted
+    /// (`harness`/`ci`) After/Review check is stale becomes `Stale`. Returns the
+    /// ids of ACs whose status was updated to `Stale`.
+    pub fn mark_checks_stale_and_reconcile_acs(
+        &mut self,
+        spec_id: &str,
+        stale_check_ids: &[String],
+    ) -> Result<Vec<String>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for check_id in stale_check_ids {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM checks WHERE id = ?1 AND spec_id = ?2)",
+                params![check_id, spec_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(SpecError::NotFound(format!("check {check_id}")));
+            }
+            tx.execute(
+                "UPDATE checks SET stale = 1 WHERE id = ?1 AND spec_id = ?2 AND stale = 0",
+                params![check_id, spec_id],
+            )?;
+        }
+
+        let checks = load_checks(&tx, spec_id)?;
+        let active_acs = load_active_acs(&tx, spec_id)?;
+        let mut updated_acs = Vec::new();
+        for ac in &active_acs {
+            let latest = checks.iter().rev().find(|check| {
+                check.ac_id.as_deref() == Some(ac.id.as_str())
+                    && matches!(check.phase, CheckPhase::After | CheckPhase::Review)
+                    && check.executor.is_trusted()
+            });
+            if let Some(check) = latest
+                && check.stale
+                && ac.status != AcStatus::Stale
+            {
+                tx.execute(
+                    "UPDATE acceptance_criteria SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![AcStatus::Stale.as_str(), now_unix(), ac.id],
+                )?;
+                updated_acs.push(ac.id.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(updated_acs)
     }
 
     pub fn record_decision(&mut self, decision: &Decision) -> Result<()> {
@@ -571,6 +631,55 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically insert a completion row and mark the owning spec `Closed`
+    /// inside a single `BEGIN IMMEDIATE` transaction. Closing is only allowed
+    /// from `Draft` or `Active`; already `Closed`/`Archived` specs are rejected
+    /// without inserting a duplicate completion.
+    pub fn close_spec(&mut self, completion: &Completion) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM specs WHERE id = ?1",
+                [&completion.spec_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let status_text =
+            current_status.ok_or_else(|| SpecError::NotFound(format!("spec {}", completion.spec_id)))?;
+        let status: SpecStatus = status_text.parse()?;
+        if !matches!(status, SpecStatus::Draft | SpecStatus::Active) {
+            return Err(SpecError::InvalidInput(format!(
+                "cannot close spec {} from status {status}",
+                completion.spec_id
+            )));
+        }
+        tx.execute(
+            "INSERT INTO completions (id, spec_id, summary, base_sha, head_sha, pass_rate, ac_coverage_pct, scope_adherence_pct, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                completion.id,
+                completion.spec_id,
+                completion.summary,
+                completion.base_sha,
+                completion.head_sha,
+                completion.pass_rate,
+                completion.ac_coverage_pct,
+                completion.scope_adherence_pct,
+                completion.created_at,
+            ],
+        )?;
+        let changed = tx.execute(
+            "UPDATE specs SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![SpecStatus::Closed.as_str(), now_unix(), completion.spec_id],
+        )?;
+        if changed == 0 {
+            return Err(SpecError::NotFound(format!("spec {}", completion.spec_id)));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_completions(&self, spec_id: &str) -> Result<Vec<Completion>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {COMPLETION_COLUMNS} FROM completions WHERE spec_id = ?1 ORDER BY created_at ASC, id ASC"
@@ -661,6 +770,30 @@ impl Store {
         }
         Ok(items)
     }
+}
+
+fn load_checks(conn: &Connection, spec_id: &str) -> Result<Vec<Check>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CHECK_COLUMNS} FROM checks WHERE spec_id = ?1 ORDER BY timestamp ASC, rowid ASC"
+    ))?;
+    let mut rows = stmt.query([spec_id])?;
+    let mut checks = Vec::new();
+    while let Some(row) = rows.next()? {
+        checks.push(row_to_check(row)?);
+    }
+    Ok(checks)
+}
+
+fn load_active_acs(conn: &Connection, spec_id: &str) -> Result<Vec<AcceptanceCriterion>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {AC_COLUMNS} FROM acceptance_criteria WHERE spec_id = ?1 AND t_invalid IS NULL ORDER BY code ASC, id ASC"
+    ))?;
+    let mut rows = stmt.query([spec_id])?;
+    let mut acs = Vec::new();
+    while let Some(row) = rows.next()? {
+        acs.push(row_to_ac(row)?);
+    }
+    Ok(acs)
 }
 
 fn configure_connection(conn: &Connection, file_backed: bool) -> Result<()> {
