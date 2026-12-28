@@ -1,0 +1,622 @@
+//! Command-line interface and dispatch for `stack-spec`.
+
+use crate::db::Store;
+use crate::error::{Result, SpecError};
+use crate::ir::{dead_end_line, decision_line, render_bench_text, render_compact, run_benchmark};
+use crate::model::{
+    AcceptanceCriterion, Constraint, ConstraintKind, DeadEnd, Decision, Spec, SpecStatus,
+};
+use crate::query;
+use clap::{Args, Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+#[derive(Debug, Parser)]
+#[command(name = "stack-spec", version, about)]
+pub struct Cli {
+    /// Workspace root directory (defaults to the current directory)
+    #[arg(long, global = true, default_value = ".")]
+    pub workspace: PathBuf,
+    /// Explicit SQLite database path (overrides the per-workspace default)
+    #[arg(long, global = true)]
+    pub db: Option<PathBuf>,
+    /// Print JSON instead of compact IR
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create a new specification, optionally with initial guards and ACs
+    Init(InitArgs),
+    /// Show active guardrails relevant to the given workspace paths
+    Guardrails(GuardrailsArgs),
+    /// Show acceptance criteria mapped to their latest evidence checks
+    Trace(TraceArgs),
+    /// Explain related records via FTS seeds and bounded graph traversal
+    Why(WhyArgs),
+    /// Record a decision (optionally superseding an older decision)
+    Decide(DecideArgs),
+    /// Record a dead end (optionally superseding an older dead end)
+    DeadEnd(DeadEndArgs),
+    /// Show bi-temporal history including invalidated records
+    History(HistoryArgs),
+    /// Compare compact IR token count against verbose Markdown/Spec Kit docs
+    Bench,
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    #[arg(long)]
+    pub title: String,
+    #[arg(long)]
+    pub goal: String,
+    #[arg(long)]
+    pub id: Option<String>,
+    #[arg(long, default_value = "draft")]
+    pub status: String,
+    #[arg(long = "allow", num_args = 1..)]
+    pub allow: Vec<String>,
+    #[arg(long = "modify", num_args = 1..)]
+    pub modify: Vec<String>,
+    #[arg(long = "forbid", num_args = 1..)]
+    pub forbid: Vec<String>,
+    #[arg(long = "kb", num_args = 1..)]
+    pub kb: Vec<String>,
+    #[arg(long = "symbol", num_args = 1..)]
+    pub symbol: Vec<String>,
+    #[arg(long = "guard", num_args = 1..)]
+    pub guard: Vec<String>,
+    #[arg(long = "ac", num_args = 1..)]
+    pub ac: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct GuardrailsArgs {
+    #[arg(value_name = "PATHS")]
+    pub paths: Vec<String>,
+    #[arg(long = "spec")]
+    pub spec: Option<String>,
+    #[arg(long = "budget")]
+    pub budget: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct TraceArgs {
+    #[arg(value_name = "SPEC_ID")]
+    pub spec_id: String,
+    #[arg(long = "budget")]
+    pub budget: Option<usize>,
+}
+
+#[derive(Debug, Args)]
+pub struct WhyArgs {
+    #[arg(value_name = "QUERY")]
+    pub query: String,
+    #[arg(long = "spec")]
+    pub spec: Option<String>,
+    #[arg(long = "depth", default_value_t = 2)]
+    pub depth: usize,
+    #[arg(long = "limit", default_value_t = 10)]
+    pub limit: usize,
+}
+
+#[derive(Debug, Args)]
+pub struct DecideArgs {
+    #[arg(long = "spec")]
+    pub spec: String,
+    #[arg(long = "title")]
+    pub title: String,
+    #[arg(long = "rationale")]
+    pub rationale: String,
+    #[arg(long = "reject", num_args = 1..)]
+    pub reject: Vec<String>,
+    #[arg(long = "kb", num_args = 1..)]
+    pub kb: Vec<String>,
+    #[arg(long = "symbol", num_args = 1..)]
+    pub symbol: Vec<String>,
+    #[arg(long = "supersedes")]
+    pub supersedes: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DeadEndArgs {
+    #[arg(long = "spec")]
+    pub spec: String,
+    #[arg(long = "hypothesis")]
+    pub hypothesis: String,
+    #[arg(long = "signal")]
+    pub signal: String,
+    #[arg(long = "constraint")]
+    pub constraint: String,
+    #[arg(long = "glob", num_args = 1..)]
+    pub glob: Vec<String>,
+    #[arg(long = "check")]
+    pub check: Option<String>,
+    #[arg(long = "supersedes")]
+    pub supersedes: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct HistoryArgs {
+    #[arg(value_name = "SPEC_ID")]
+    pub spec_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitOutput {
+    pub spec: Spec,
+    pub constraints: Vec<Constraint>,
+    pub acceptance: Vec<AcceptanceCriterion>,
+    pub rendered: String,
+}
+
+impl Cli {
+    /// Resolve the store and execute the parsed command, returning the text to
+    /// print to stdout.
+    pub fn execute(&self) -> Result<String> {
+        // `bench` is purely synthetic and must run even when the database path
+        // is unusable, so dispatch it before opening SQLite.
+        if matches!(self.command, Command::Bench) {
+            return self.bench_output();
+        }
+        let mut store = self.open_store()?;
+        match &self.command {
+            Command::Init(args) => self.run_init(&mut store, args),
+            Command::Guardrails(args) => {
+                let projection = query::guardrails(
+                    &store,
+                    args.spec.as_deref(),
+                    &args.paths,
+                    args.budget,
+                )?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&projection)?)
+                } else {
+                    Ok(projection.rendered)
+                }
+            }
+            Command::Trace(args) => {
+                let projection = query::trace(&store, &args.spec_id, args.budget)?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&projection)?)
+                } else {
+                    Ok(projection.rendered)
+                }
+            }
+            Command::Why(args) => {
+                let projection = query::why(
+                    &store,
+                    &args.query,
+                    args.spec.as_deref(),
+                    args.depth,
+                    args.limit,
+                )?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&projection)?)
+                } else {
+                    Ok(projection.rendered)
+                }
+            }
+            Command::Decide(args) => self.run_decide(&mut store, args),
+            Command::DeadEnd(args) => self.run_dead_end(&mut store, args),
+            Command::History(args) => {
+                let projection = query::history(&store, &args.spec_id)?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&projection)?)
+                } else {
+                    Ok(projection.rendered)
+                }
+            }
+            Command::Bench => self.bench_output(),
+        }
+    }
+
+    fn bench_output(&self) -> Result<String> {
+        let report = run_benchmark();
+        if self.json {
+            Ok(serde_json::to_string_pretty(&report)?)
+        } else {
+            Ok(render_bench_text(&report))
+        }
+    }
+
+    fn open_store(&self) -> Result<Store> {
+        if let Some(db) = &self.db {
+            if let Some(parent) = db.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            Store::open(db)
+        } else {
+            Store::open_workspace(&self.workspace)
+        }
+    }
+
+    fn run_init(&self, store: &mut Store, args: &InitArgs) -> Result<String> {
+        let mut spec = Spec::new(&args.title, &args.goal);
+        if let Some(id) = &args.id {
+            spec.id = id.clone();
+        }
+        spec.status = args.status.parse::<SpecStatus>()?;
+        spec.scope_allow = args.allow.clone();
+        spec.scope_modify = args.modify.clone();
+        spec.scope_forbid = args.forbid.clone();
+        spec.kb_refs = args.kb.clone();
+        spec.symbol_refs = args.symbol.clone();
+
+        // Parse and validate every child argument before touching SQLite.
+        let mut constraints = Vec::with_capacity(args.guard.len());
+        for raw in &args.guard {
+            let (kind_text, statement) = raw.split_once(':').ok_or_else(|| {
+                SpecError::InvalidInput(format!(
+                    "invalid --guard value {raw:?}; expected KIND:STATEMENT"
+                ))
+            })?;
+            let kind: ConstraintKind = kind_text.trim().parse()?;
+            constraints.push(Constraint::new(&spec.id, kind, statement.trim(), 10));
+        }
+        let mut acceptance = Vec::with_capacity(args.ac.len());
+        for raw in &args.ac {
+            let (code, description) = raw.split_once(':').ok_or_else(|| {
+                SpecError::InvalidInput(format!(
+                    "invalid --ac value {raw:?}; expected CODE:DESCRIPTION"
+                ))
+            })?;
+            acceptance.push(AcceptanceCriterion::new(
+                &spec.id,
+                code.trim(),
+                description.trim(),
+                None,
+            ));
+        }
+
+        store.create_spec_with_children(&spec, &constraints, &acceptance)?;
+        let constraints = store.list_active_constraints(&spec.id)?;
+        let acceptance = store.list_active_acs(&spec.id)?;
+        let rendered = render_compact(&spec, &constraints, &acceptance, &[], &[], &[], None);
+        if self.json {
+            let output = InitOutput {
+                spec,
+                constraints,
+                acceptance,
+                rendered,
+            };
+            Ok(serde_json::to_string_pretty(&output)?)
+        } else {
+            Ok(rendered)
+        }
+    }
+
+    fn run_decide(&self, store: &mut Store, args: &DecideArgs) -> Result<String> {
+        let mut decision = Decision::new(&args.spec, &args.title, &args.rationale);
+        decision.alternatives_rejected = args.reject.clone();
+        decision.kb_refs = args.kb.clone();
+        decision.symbol_refs = args.symbol.clone();
+        match &args.supersedes {
+            Some(old_id) => store.supersede_decision(old_id, &decision)?,
+            None => store.record_decision(&decision)?,
+        }
+        if self.json {
+            Ok(serde_json::to_string_pretty(&decision)?)
+        } else {
+            Ok(decision_line(&decision))
+        }
+    }
+
+    fn run_dead_end(&self, store: &mut Store, args: &DeadEndArgs) -> Result<String> {
+        let mut dead_end = DeadEnd::new(
+            &args.spec,
+            &args.hypothesis,
+            &args.signal,
+            &args.constraint,
+        );
+        dead_end.scope_globs = args.glob.clone();
+        dead_end.evidence_check_id = args.check.clone();
+        match &args.supersedes {
+            Some(old_id) => store.supersede_dead_end(old_id, &dead_end)?,
+            None => store.record_dead_end(&dead_end)?,
+        }
+        if self.json {
+            Ok(serde_json::to_string_pretty(&dead_end)?)
+        } else {
+            Ok(dead_end_line(&dead_end))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("stack-spec").chain(args.iter().copied()))
+            .unwrap()
+    }
+
+    #[test]
+    fn parses_and_runs_init_then_projections() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("cli.sqlite");
+        let db_str = db.to_str().unwrap();
+
+        let init = parse(&[
+            "--db",
+            db_str,
+            "init",
+            "--id",
+            "spec-cli",
+            "--title",
+            "Search",
+            "--goal",
+            "Find things",
+            "--status",
+            "active",
+            "--allow",
+            "src/**",
+            "--modify",
+            "src/db/**",
+            "--forbid",
+            "vendor/**",
+            "--kb",
+            "kb://search",
+            "--symbol",
+            "search_fts",
+            "--guard",
+            "ubiquitous:Index must be Porter tokenized",
+            "--guard",
+            "unwanted:Never hard delete rows",
+            "--ac",
+            "AC-1:Search returns hits",
+        ]);
+        let out = init.execute().unwrap();
+        assert!(out.contains("@spec spec-cli [active]"));
+        assert!(out.contains("@scope +[src/**] ~[src/db/**] ![vendor/**]"));
+        assert!(out.contains("@guard"));
+        assert!(out.contains("Index must be Porter tokenized"));
+        assert!(out.contains("@ac AC-1 [pending] Search returns hits"));
+
+        // Guardrails filters by path.
+        let guard = parse(&[
+            "--db",
+            db_str,
+            "guardrails",
+            "vendor/locked.rs",
+        ]);
+        let guarded = guard.execute().unwrap();
+        assert!(guarded.contains("@spec spec-cli"));
+        assert!(guarded.contains("@guard"));
+
+        // Trace.
+        let trace = parse(&["--db", db_str, "trace", "spec-cli"]);
+        let traced = trace.execute().unwrap();
+        assert!(traced.contains("@ac AC-1"));
+        assert!(traced.contains("unproven"));
+
+        // Decide + supersedes + history.
+        let decide1 = parse(&[
+            "--db",
+            db_str,
+            "decide",
+            "--spec",
+            "spec-cli",
+            "--title",
+            "Use FTS5",
+            "--rationale",
+            "Bundled and fast",
+            "--reject",
+            "LIKE queries",
+            "--reject",
+            "external service",
+        ]);
+        let dec_line = decide1.execute().unwrap();
+        assert!(dec_line.starts_with("@dec "));
+
+        let decide_old = parse(&[
+            "--db",
+            db_str,
+            "--json",
+            "decide",
+            "--spec",
+            "spec-cli",
+            "--title",
+            "Old choice",
+            "--rationale",
+            "Initial rationale",
+        ]);
+        let out = decide_old.execute().unwrap();
+        let old_value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let old_id = old_value["id"].as_str().unwrap().to_string();
+
+        let decide2 = parse(&[
+            "--db",
+            db_str,
+            "decide",
+            "--spec",
+            "spec-cli",
+            "--title",
+            "Use FTS5 porter",
+            "--rationale",
+            "Stemming helps",
+            "--supersedes",
+            &old_id,
+        ]);
+        let out = decide2.execute().unwrap();
+        assert!(out.contains("Use FTS5 porter"));
+
+        let history = parse(&["--db", db_str, "history", "spec-cli"]);
+        let hist = history.execute().unwrap();
+        assert!(hist.contains("@supersedes"));
+        assert!(hist.contains("[invalidated@"));
+        assert!(hist.contains("[active]"));
+    }
+
+    #[test]
+    fn runs_dead_end_why_history_and_bench() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("cli2.sqlite");
+        let db_str = db.to_str().unwrap();
+        let init = parse(&[
+            "--db",
+            db_str,
+            "init",
+            "--id",
+            "spec-2",
+            "--title",
+            "Topic",
+            "--goal",
+            "Goal",
+            "--status",
+            "active",
+            "--ac",
+            "AC-1:Unique keyword zebra appears in the criterion",
+        ]);
+        init.execute().unwrap();
+
+        let dead = parse(&[
+            "--db",
+            db_str,
+            "dead-end",
+            "--spec",
+            "spec-2",
+            "--hypothesis",
+            "Use zebra cache",
+            "--signal",
+            "Stale reads",
+            "--constraint",
+            "Must be strongly consistent",
+            "--glob",
+            "src/**",
+        ]);
+        let dead_out = dead.execute().unwrap();
+        assert!(dead_out.starts_with("@dead "));
+
+        let why = parse(&["--db", db_str, "why", "zebra", "--spec", "spec-2"]);
+        let why_out = why.execute().unwrap();
+        assert!(why_out.contains("@ac AC-1"));
+        assert!(why_out.contains("@dead "));
+
+        let history = parse(&["--db", db_str, "history", "spec-2"]);
+        let history_out = history.execute().unwrap();
+        assert!(history_out.contains("@ac AC-1 [active]"));
+        assert!(history_out.contains("@dead "));
+
+        let bench = parse(&["bench"]);
+        let bench_out = bench.execute().unwrap();
+        assert!(bench_out.contains("compact_ir"));
+        assert!(bench_out.contains("savings"));
+
+        let bench_json = parse(&["--json", "bench"]);
+        let json_out = bench_json.execute().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert!(parsed["compact_tokens"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn json_flag_outputs_structured_projection() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("cli3.sqlite");
+        let db_str = db.to_str().unwrap();
+        let init = parse(&[
+            "--db",
+            db_str,
+            "--json",
+            "init",
+            "--id",
+            "spec-json",
+            "--title",
+            "JSON",
+            "--goal",
+            "Structured output",
+        ]);
+        let out = init.execute().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["spec"]["id"], "spec-json");
+        assert!(value["rendered"].as_str().unwrap().contains("@spec spec-json"));
+
+        let trace = parse(&["--db", db_str, "--json", "trace", "spec-json"]);
+        let out = trace.execute().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["spec"]["id"], "spec-json");
+    }
+
+    #[test]
+    fn malformed_second_guard_leaves_no_partial_init_rows() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("atomic.sqlite");
+        let db_str = db.to_str().unwrap();
+        let bad = parse(&[
+            "--db",
+            db_str,
+            "init",
+            "--id",
+            "spec-atomic",
+            "--title",
+            "Atomic",
+            "--goal",
+            "All or nothing",
+            "--guard",
+            "ubiquitous:First guard parses",
+            "--guard",
+            "no-colon-malformed",
+        ]);
+        assert!(bad.execute().is_err());
+        let store = Store::open(&db).unwrap();
+        assert!(store.list_specs().unwrap().is_empty());
+        assert!(store.list_all_constraints("spec-atomic").unwrap().is_empty());
+    }
+
+    #[test]
+    fn bench_runs_without_opening_a_database() {
+        let dir = tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        fs::write(&blocker, b"x").unwrap();
+        let unusable_db = blocker.join("db.sqlite");
+        let db_str = unusable_db.to_str().unwrap();
+        let bench = parse(&["--db", db_str, "bench"]);
+        let out = bench.execute().unwrap();
+        assert!(out.contains("compact_ir"));
+        assert!(out.contains("savings"));
+    }
+
+    #[test]
+    fn invalid_guard_and_ac_formats_are_rejected() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("cli4.sqlite");
+        let db_str = db.to_str().unwrap();
+        let bad_guard = parse(&[
+            "--db",
+            db_str,
+            "init",
+            "--id",
+            "spec-bad",
+            "--title",
+            "Bad",
+            "--goal",
+            "Bad",
+            "--guard",
+            "no-colon",
+        ]);
+        assert!(bad_guard.execute().is_err());
+
+        let bad_ac = parse(&[
+            "--db",
+            db_str,
+            "init",
+            "--id",
+            "spec-bad2",
+            "--title",
+            "Bad",
+            "--goal",
+            "Bad",
+            "--ac",
+            "no-colon",
+        ]);
+        assert!(bad_ac.execute().is_err());
+    }
+}

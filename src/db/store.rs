@@ -7,6 +7,7 @@ use crate::model::{
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 use std::thread;
@@ -26,6 +27,14 @@ const DECISION_COLUMNS: &str = "id, spec_id, title, rationale, alternatives_reje
 const DEAD_END_COLUMNS: &str = "id, spec_id, hypothesis, failure_signal, constraint_discovered, scope_globs, evidence_check_id, t_valid, t_invalid, created_at";
 const EDGE_COLUMNS: &str = "id, spec_id, from_id, to_id, kind, created_at";
 const COMPLETION_COLUMNS: &str = "id, spec_id, summary, base_sha, head_sha, pass_rate, ac_coverage_pct, scope_adherence_pct, created_at";
+
+/// An edge discovered by bounded recursive traversal, tagged with its minimum
+/// hop depth from the seed set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraversedEdge {
+    pub edge: Edge,
+    pub depth: i64,
+}
 
 pub struct Store {
     conn: Connection,
@@ -58,30 +67,46 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO specs (id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                spec.id,
-                spec.title,
-                spec.goal,
-                spec.status.as_str(),
-                encode_strings(&spec.scope_allow)?,
-                encode_strings(&spec.scope_modify)?,
-                encode_strings(&spec.scope_forbid)?,
-                encode_strings(&spec.kb_refs)?,
-                encode_strings(&spec.symbol_refs)?,
-                spec.created_at,
-                spec.updated_at,
-            ],
-        )?;
-        replace_fts(
-            &tx,
-            FTS_SPEC,
-            &spec.id,
-            &spec.id,
-            &spec.title,
-            &spec.goal,
-        )?;
+        insert_spec(&tx, spec)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Insert a spec together with its initial constraints and acceptance
+    /// criteria in a single `BEGIN IMMEDIATE` transaction, including all FTS
+    /// index rows. Either every child row lands or none do.
+    pub fn create_spec_with_children(
+        &mut self,
+        spec: &Spec,
+        constraints: &[Constraint],
+        acs: &[AcceptanceCriterion],
+    ) -> Result<()> {
+        for constraint in constraints {
+            if constraint.spec_id != spec.id {
+                return Err(SpecError::InvalidInput(format!(
+                    "constraint {} belongs to spec {}, not {}",
+                    constraint.id, constraint.spec_id, spec.id
+                )));
+            }
+        }
+        for ac in acs {
+            if ac.spec_id != spec.id {
+                return Err(SpecError::InvalidInput(format!(
+                    "acceptance criterion {} belongs to spec {}, not {}",
+                    ac.id, ac.spec_id, spec.id
+                )));
+            }
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_spec(&tx, spec)?;
+        for constraint in constraints {
+            insert_constraint(&tx, constraint)?;
+        }
+        for ac in acs {
+            insert_ac(&tx, ac)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -220,7 +245,7 @@ impl Store {
 
     pub fn list_checks(&self, spec_id: &str) -> Result<Vec<Check>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {CHECK_COLUMNS} FROM checks WHERE spec_id = ?1 ORDER BY timestamp ASC, id ASC"
+            "SELECT {CHECK_COLUMNS} FROM checks WHERE spec_id = ?1 ORDER BY timestamp ASC, rowid ASC"
         ))?;
         let mut rows = stmt.query([spec_id])?;
         let mut checks = Vec::new();
@@ -454,6 +479,74 @@ impl Store {
             edges.push(row_to_edge(row)?);
         }
         Ok(edges)
+    }
+
+    /// Traverse `edges` in both directions starting from `seed_ids`, up to
+    /// `max_depth` hops, using a bounded SQLite recursive CTE with cycle
+    /// prevention via a path string. Results are deterministic (`depth ASC,
+    /// edge_id ASC`).
+    pub fn traverse_edges_recursive(
+        &self,
+        spec_id: Option<&str>,
+        seed_ids: &[String],
+        max_depth: usize,
+    ) -> Result<Vec<TraversedEdge>> {
+        if seed_ids.is_empty() || max_depth == 0 {
+            return Ok(Vec::new());
+        }
+        let mut unique_seeds: Vec<String> = Vec::new();
+        for seed in seed_ids {
+            if !unique_seeds.contains(seed) {
+                unique_seeds.push(seed.clone());
+            }
+        }
+        let seeds_json = serde_json::to_string(&unique_seeds)?;
+        let depth_value = i64::try_from(max_depth).unwrap_or(i64::MAX);
+        // Node IDs are hex-encoded inside `|` delimiters so IDs containing
+        // commas, pipes, or any other punctuation can never collide in the
+        // cycle-detection path. Seeds are bound as one JSON array to avoid
+        // SQLite's compound SELECT limit for large seed sets.
+        let sql = "WITH RECURSIVE \
+             seed(id) AS (SELECT value FROM json_each(?1)), \
+             walk(node_id, depth, path) AS ( \
+                 SELECT id, 0, '|' || hex(id) || '|' FROM seed \
+                 UNION ALL \
+                 SELECT nxt.dst, w.depth + 1, w.path || hex(nxt.dst) || '|' \
+                 FROM walk w \
+                 JOIN ( \
+                     SELECT from_id AS src, to_id AS dst, spec_id FROM edges \
+                     UNION ALL \
+                     SELECT to_id AS src, from_id AS dst, spec_id FROM edges \
+                 ) nxt ON nxt.src = w.node_id \
+                 WHERE w.depth < ?2 \
+                   AND (?3 IS NULL OR nxt.spec_id = ?3) \
+                   AND instr(w.path, '|' || hex(nxt.dst) || '|') = 0 \
+             ) \
+             SELECT e.id, e.spec_id, e.from_id, e.to_id, e.kind, e.created_at, \
+                    MIN(w.depth) + 1 AS depth \
+             FROM walk w \
+             JOIN edges e ON (e.from_id = w.node_id OR e.to_id = w.node_id) \
+             WHERE w.depth < ?2 \
+               AND (?3 IS NULL OR e.spec_id = ?3) \
+             GROUP BY e.id, e.spec_id, e.from_id, e.to_id, e.kind, e.created_at \
+             ORDER BY depth ASC, e.id ASC";
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query(params![seeds_json, depth_value, spec_id])?;
+        let mut traversed = Vec::new();
+        while let Some(row) = rows.next()? {
+            traversed.push(TraversedEdge {
+                edge: Edge {
+                    id: row.get(0)?,
+                    spec_id: row.get(1)?,
+                    from_id: row.get(2)?,
+                    to_id: row.get(3)?,
+                    kind: row.get::<_, String>(4)?.parse()?,
+                    created_at: row.get(5)?,
+                },
+                depth: row.get(6)?,
+            });
+        }
+        Ok(traversed)
     }
 
     pub fn record_completion(&mut self, completion: &Completion) -> Result<()> {
@@ -804,7 +897,55 @@ fn insert_dead_end(tx: &Transaction<'_>, dead_end: &DeadEnd) -> Result<()> {
     Ok(())
 }
 
+fn insert_spec(tx: &Transaction<'_>, spec: &Spec) -> Result<()> {
+    tx.execute(
+        "INSERT INTO specs (id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            spec.id,
+            spec.title,
+            spec.goal,
+            spec.status.as_str(),
+            encode_strings(&spec.scope_allow)?,
+            encode_strings(&spec.scope_modify)?,
+            encode_strings(&spec.scope_forbid)?,
+            encode_strings(&spec.kb_refs)?,
+            encode_strings(&spec.symbol_refs)?,
+            spec.created_at,
+            spec.updated_at,
+        ],
+    )?;
+    replace_fts(tx, FTS_SPEC, &spec.id, &spec.id, &spec.title, &spec.goal)?;
+    Ok(())
+}
+
+fn entity_belongs_to_spec(
+    tx: &Transaction<'_>,
+    spec_id: &str,
+    entity_id: &str,
+) -> Result<bool> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM specs WHERE id = ?2 AND id = ?1) \
+          OR EXISTS(SELECT 1 FROM constraints WHERE spec_id = ?2 AND id = ?1) \
+          OR EXISTS(SELECT 1 FROM acceptance_criteria WHERE spec_id = ?2 AND id = ?1) \
+          OR EXISTS(SELECT 1 FROM checks WHERE spec_id = ?2 AND id = ?1) \
+          OR EXISTS(SELECT 1 FROM decisions WHERE spec_id = ?2 AND id = ?1) \
+          OR EXISTS(SELECT 1 FROM dead_ends WHERE spec_id = ?2 AND id = ?1) \
+          OR EXISTS(SELECT 1 FROM completions WHERE spec_id = ?2 AND id = ?1)",
+        params![entity_id, spec_id],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
 fn insert_edge(tx: &Transaction<'_>, edge: &Edge) -> Result<()> {
+    for (endpoint, entity_id) in [("from_id", &edge.from_id), ("to_id", &edge.to_id)] {
+        if !entity_belongs_to_spec(tx, &edge.spec_id, entity_id)? {
+            return Err(SpecError::InvalidInput(format!(
+                "edge {endpoint} {entity_id} does not exist in spec {}",
+                edge.spec_id
+            )));
+        }
+    }
     tx.execute(
         "INSERT INTO edges (id, spec_id, from_id, to_id, kind, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
@@ -1429,6 +1570,85 @@ mod tests {
             threads * per_thread
         );
         assert_eq!(store.list_checks(&spec_id).unwrap().len(), threads * per_thread);
+    }
+
+    #[test]
+    fn traverse_edges_handles_comma_ids_and_more_than_500_seeds() {
+        let mut store = Store::open_in_memory().unwrap();
+        let spec = Spec::new("Traversal", "Cycle safety and large seeds");
+        let spec_id = spec.id.clone();
+        store.create_spec(&spec).unwrap();
+        for id in ["a,b", "b", "c"] {
+            let mut decision = Decision::new(&spec_id, format!("node {id}"), "rationale");
+            decision.id = id.to_string();
+            store.record_decision(&decision).unwrap();
+        }
+        store
+            .add_edge(&Edge::new(&spec_id, "a,b", "b", EdgeKind::RelatedTo))
+            .unwrap();
+        store
+            .add_edge(&Edge::new(&spec_id, "b", "c", EdgeKind::RelatedTo))
+            .unwrap();
+
+        let traversed = store
+            .traverse_edges_recursive(Some(&spec_id), &["a,b".to_string()], 3)
+            .unwrap();
+        assert_eq!(traversed.len(), 2);
+        assert!(traversed.iter().any(|item| item.edge.from_id == "a,b" && item.edge.to_id == "b"));
+        assert!(traversed.iter().any(|item| item.edge.from_id == "b" && item.edge.to_id == "c"));
+
+        // More than SQLite's 500-term compound SELECT limit.
+        let mut seeds = vec!["a,b".to_string()];
+        for i in 0..520 {
+            seeds.push(format!("missing-seed-{i}"));
+        }
+        let large = store
+            .traverse_edges_recursive(Some(&spec_id), &seeds, 2)
+            .unwrap();
+        assert!(!large.is_empty());
+    }
+
+    #[test]
+    fn add_edge_rejects_nonexistent_and_cross_spec_endpoints() {
+        let mut store = Store::open_in_memory().unwrap();
+        let spec_a = Spec::new("Spec A", "Owns an edge endpoint");
+        let spec_b = Spec::new("Spec B", "Other spec");
+        let a_id = spec_a.id.clone();
+        let b_id = spec_b.id.clone();
+        store.create_spec(&spec_a).unwrap();
+        store.create_spec(&spec_b).unwrap();
+
+        let mut a_decision = Decision::new(&a_id, "A decision", "rationale");
+        a_decision.id = "dec-a".to_string();
+        store.record_decision(&a_decision).unwrap();
+        let mut b_decision = Decision::new(&b_id, "B decision", "rationale");
+        b_decision.id = "dec-b".to_string();
+        store.record_decision(&b_decision).unwrap();
+
+        let missing = Edge::new(&a_id, "dec-a", "does-not-exist", EdgeKind::RelatedTo);
+        assert!(matches!(store.add_edge(&missing), Err(SpecError::InvalidInput(_))));
+        let cross = Edge::new(&a_id, "dec-a", "dec-b", EdgeKind::RelatedTo);
+        assert!(matches!(store.add_edge(&cross), Err(SpecError::InvalidInput(_))));
+        assert!(store.list_edges_for_spec(&a_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_checks_breaks_same_timestamp_ties_by_insertion_order() {
+        let mut store = Store::open_in_memory().unwrap();
+        let spec = Spec::new("Checks", "Same second ordering");
+        let spec_id = spec.id.clone();
+        store.create_spec(&spec).unwrap();
+        let mut first = Check::new(&spec_id, CheckPhase::After, "first", 0, true, 1, "d1");
+        first.id = "chk-z-first".to_string();
+        first.timestamp = 500;
+        store.record_check(&first).unwrap();
+        let mut second = Check::new(&spec_id, CheckPhase::After, "second", 1, false, 1, "d2");
+        second.id = "chk-a-second".to_string();
+        second.timestamp = 500;
+        store.record_check(&second).unwrap();
+        let checks = store.list_checks(&spec_id).unwrap();
+        assert_eq!(checks[0].id, "chk-z-first");
+        assert_eq!(checks[1].id, "chk-a-second");
     }
 
     #[test]
