@@ -25,6 +25,13 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
 
 const SCHEMA_V3: &str = r#"
 ALTER TABLE specs ADD COLUMN base_sha TEXT;
+ALTER TABLE specs ADD COLUMN workspace TEXT;
+CREATE TABLE hook_shown (
+    session_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    shown_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, item_id)
+);
 "#;
 
 /// Adds contract approval, per-checkout evidence, and forced closes. Version 1

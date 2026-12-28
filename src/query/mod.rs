@@ -23,7 +23,32 @@ pub struct GuardrailsProjection {
     pub specs: Vec<Spec>,
     pub constraints: Vec<Constraint>,
     pub dead_ends: Vec<DeadEnd>,
+    /// Active specs from other checkouts, left out of the projection.
+    pub other_active: Vec<String>,
     pub rendered: String,
+}
+
+/// Specs this checkout is working on: its own active ones, or else its own
+/// drafts. When it has none, for example in a fresh worktree, fall back to
+/// every active or draft spec in the repository.
+fn current_specs(all: &[Spec], local: Option<Vec<String>>) -> Vec<Spec> {
+    let pick = |status: SpecStatus, local: Option<&[String]>| -> Vec<Spec> {
+        all.iter()
+            .filter(|spec| spec.status == status)
+            .filter(|spec| local.is_none_or(|ids| ids.contains(&spec.id)))
+            .cloned()
+            .collect()
+    };
+    let mut found = Vec::new();
+    for scope in [local.as_deref(), None] {
+        for status in [SpecStatus::Active, SpecStatus::Draft] {
+            if found.is_empty() {
+                found = pick(status, scope);
+            }
+        }
+    }
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    found
 }
 
 pub fn guardrails(
@@ -32,25 +57,19 @@ pub fn guardrails(
     paths: &[String],
     max_tokens: Option<usize>,
 ) -> Result<GuardrailsProjection> {
-    let specs: Vec<Spec> = match spec_id {
+    let all = store.list_specs()?;
+    let specs = match spec_id {
         Some(id) => vec![store.get_spec(id)?],
-        None => {
-            let all = store.list_specs()?;
-            let mut active: Vec<Spec> = all
-                .iter()
-                .filter(|spec| spec.status == SpecStatus::Active)
-                .cloned()
-                .collect();
-            if active.is_empty() {
-                active = all
-                    .iter()
-                    .filter(|spec| spec.status == SpecStatus::Draft)
-                    .cloned()
-                    .collect();
-            }
-            active.sort_by(|a, b| a.id.cmp(&b.id));
-            active
-        }
+        None => current_specs(&all, store.local_spec_ids()?),
+    };
+    let is_current = |spec: &Spec| specs.iter().any(|current| current.id == spec.id);
+    let other_active: Vec<String> = match spec_id {
+        Some(_) => Vec::new(),
+        None => all
+            .iter()
+            .filter(|spec| spec.status == SpecStatus::Active && !is_current(spec))
+            .map(|spec| spec.id.clone())
+            .collect(),
     };
 
     let mut constraints = Vec::new();
@@ -68,12 +87,12 @@ pub fn guardrails(
         }
     }
 
-    // What failed in finished work still applies to the same files. Only
-    // dead ends tied to one of the given paths carry over, so closed specs
-    // don't flood unrelated tasks.
+    // What failed in other work still applies to the same files. Only dead ends
+    // tied to one of the given paths carry over, so finished and parallel
+    // specs don't flood this task.
     if spec_id.is_none() && !paths.is_empty() {
-        for spec in store.list_specs()? {
-            if spec.status != SpecStatus::Closed {
+        for spec in &all {
+            if spec.status == SpecStatus::Archived || is_current(spec) {
                 continue;
             }
             for dead_end in store.list_active_dead_ends(&spec.id)? {
@@ -97,6 +116,10 @@ pub fn guardrails(
             static_lines.push(guard_line(constraint));
         }
     }
+    if !other_active.is_empty() {
+        let ids: Vec<String> = other_active.iter().map(|id| sanitize(id)).collect();
+        static_lines.push(format!("@other active elsewhere: {}", ids.join(", ")));
+    }
     let dynamic_lines: Vec<String> = dead_ends.iter().map(dead_end_line).collect();
     let rendered = fit_to_budget(&static_lines, &dynamic_lines, max_tokens);
 
@@ -104,6 +127,7 @@ pub fn guardrails(
         specs,
         constraints,
         dead_ends,
+        other_active,
         rendered,
     })
 }
@@ -887,6 +911,43 @@ mod tests {
         assert_eq!(ids(&["src/db/x.rs".to_string()]), vec!["de-db"]);
         assert!(ids(&["src/ui/x.rs".to_string()]).is_empty());
         assert!(ids(&[]).is_empty());
+    }
+
+    #[test]
+    fn guardrails_focus_on_specs_from_this_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("shared.sqlite");
+        let open = |name: &str| {
+            let checkout = dir.path().join(name);
+            std::fs::create_dir_all(&checkout).unwrap();
+            Store::open(&db).unwrap().with_workspace(&checkout).unwrap()
+        };
+        for name in ["one", "two"] {
+            let mut store = open(name);
+            let mut spec = Spec::new(name, "goal");
+            spec.id = format!("spec-{name}");
+            spec.status = SpecStatus::Active;
+            store.create_spec(&spec).unwrap();
+            add_constraint(&mut store, &spec.id, &format!("con-{name}"), &[], name);
+            let mut dead_end = DeadEnd::new(&spec.id, name, "sig", "rule");
+            dead_end.scope_globs = vec!["src/**".to_string()];
+            store.record_dead_end(&dead_end).unwrap();
+        }
+
+        let paths = ["src/x.rs".to_string()];
+        let one = guardrails(&open("one"), None, &paths, None).unwrap();
+        assert_eq!(one.constraints.len(), 1);
+        assert_eq!(one.constraints[0].id, "con-one");
+        assert_eq!(one.other_active, vec!["spec-two"]);
+        // Dead ends about the same files still come through, own first.
+        let hypotheses: Vec<&str> =
+            one.dead_ends.iter().map(|item| item.hypothesis.as_str()).collect();
+        assert_eq!(hypotheses, vec!["one", "two"]);
+
+        // A checkout without its own spec sees all of them.
+        let fresh = guardrails(&open("three"), None, &paths, None).unwrap();
+        assert_eq!(fresh.specs.len(), 2);
+        assert!(fresh.other_active.is_empty());
     }
 
     fn add_ac_with_checks(

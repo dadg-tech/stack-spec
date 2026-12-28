@@ -83,7 +83,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert_spec(&tx, spec)?;
+        insert_spec(&tx, spec, self.workspace.as_deref())?;
         tx.commit()?;
         Ok(())
     }
@@ -116,7 +116,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert_spec(&tx, spec)?;
+        insert_spec(&tx, spec, self.workspace.as_deref())?;
         for constraint in constraints {
             insert_constraint(&tx, constraint)?;
         }
@@ -148,6 +148,39 @@ impl Store {
             specs.push(row_to_spec(row)?);
         }
         Ok(specs)
+    }
+
+    /// Ids of specs created or checked in this checkout, or `None` when the
+    /// store isn't tied to one.
+    pub fn local_spec_ids(&self) -> Result<Option<Vec<String>>> {
+        let Some(workspace) = &self.workspace else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM specs WHERE workspace = ?1 \
+             UNION SELECT spec_id FROM checks WHERE workspace = ?1",
+        )?;
+        let ids = stmt
+            .query_map([workspace], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(Some(ids))
+    }
+
+    /// Remember that a hook showed `item_id` in a session. Returns false when
+    /// it already had. Entries from sessions older than a week are dropped.
+    pub fn mark_shown(&mut self, session_id: &str, item_id: &str) -> Result<bool> {
+        let now = now_unix();
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO hook_shown (session_id, item_id, shown_at) VALUES (?1, ?2, ?3)",
+            params![session_id, item_id, now],
+        )?;
+        if inserted > 0 {
+            self.conn.execute(
+                "DELETE FROM hook_shown WHERE shown_at < ?1",
+                [now - 7 * 24 * 60 * 60],
+            )?;
+        }
+        Ok(inserted > 0)
     }
 
     pub fn update_spec_status(&mut self, id: &str, status: SpecStatus) -> Result<()> {
@@ -1135,9 +1168,9 @@ fn insert_dead_end(tx: &Transaction<'_>, dead_end: &DeadEnd) -> Result<()> {
     Ok(())
 }
 
-fn insert_spec(tx: &Transaction<'_>, spec: &Spec) -> Result<()> {
+fn insert_spec(tx: &Transaction<'_>, spec: &Spec, workspace: Option<&str>) -> Result<()> {
     tx.execute(
-        "INSERT INTO specs (id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO specs (id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at, workspace) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             spec.id,
             spec.title,
@@ -1150,6 +1183,7 @@ fn insert_spec(tx: &Transaction<'_>, spec: &Spec) -> Result<()> {
             encode_strings(&spec.symbol_refs)?,
             spec.created_at,
             spec.updated_at,
+            workspace,
         ],
     )?;
     replace_fts(tx, FTS_SPEC, &spec.id, &spec.id, &spec.title, &spec.goal)?;
