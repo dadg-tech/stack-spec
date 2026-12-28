@@ -6,7 +6,8 @@ pub mod git;
 pub mod runner;
 
 pub use audit::{
-    AuditCard, AuditException, AuditExceptionKind, CloseResult, audit, close, render_close_text,
+    AuditCard, AuditException, AuditExceptionKind, AuditVerdict, CloseResult, audit, close,
+    render_close_text,
 };
 pub use digest::{compute_input_digest, refresh_staleness};
 pub use git::{GitReport, inspect_git};

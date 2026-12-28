@@ -1,7 +1,9 @@
 pub mod cli;
 pub mod db;
 pub mod error;
+pub mod export;
 pub mod ir;
+pub mod mcp;
 pub mod model;
 pub mod query;
 pub mod scope;
