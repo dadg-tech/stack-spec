@@ -168,6 +168,68 @@ fn committing_does_not_hide_out_of_scope_changes() {
 }
 
 #[test]
+fn mcp_runs_only_approved_commands_and_keeps_the_close_gate() {
+    let temp = tempdir().unwrap();
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let db = temp.path().join("specs.sqlite");
+    run_ok(
+        &workspace,
+        &db,
+        &[
+            "init", "--id", "s", "--title", "t", "--goal", "g", "--status", "active",
+            "--ac", "AC-1:Works", "--ac-cmd", "AC-1:touch ran.txt; echo broken; test -f ok.txt",
+            "--ac-watch", "AC-1:ok.txt",
+        ],
+    );
+    let call = |name: &str, arguments: Value| -> (bool, String) {
+        let mut child = Command::new(BIN)
+            .arg("--workspace")
+            .arg(&workspace)
+            .arg("--db")
+            .arg(&db)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
+        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let result = &response["result"];
+        (
+            result["isError"].as_bool().unwrap(),
+            result["content"][0]["text"].as_str().unwrap().to_string(),
+        )
+    };
+    let verify = || call("spec_verify", json!({ "spec_id": "s", "ac": "AC-1" }));
+    let close = || call("spec_close", json!({ "spec_id": "s", "summary": "done" }));
+
+    // Nothing runs before a person approves it.
+    assert!(run_ok(&workspace, &db, &["list"]).contains("approval=waiting passing=0/1"));
+    assert!(verify().0);
+    assert!(!workspace.join("ran.txt").exists());
+
+    approve_as_person(&workspace, &db, "s");
+    let (is_error, text) = verify();
+    assert!(!is_error && text.contains("passed=false") && text.contains("broken"), "{text}");
+    assert!(call("spec_audit", json!({ "spec_id": "s" })).1.starts_with("verdict: FAIL"));
+    assert!(close().0);
+
+    fs::write(workspace.join("ok.txt"), "").unwrap();
+    assert!(verify().1.contains("executor=harness"));
+    assert!(run_ok(&workspace, &db, &["list"]).contains("approval=approved passing=1/1"));
+    let (is_error, text) = close();
+    assert!(!is_error && text.contains("completed=true"), "{text}");
+    assert_eq!(run_ok(&workspace, &db, &["list"]).trim(), "no specs");
+    assert!(run_ok(&workspace, &db, &["list", "--all"]).contains("[closed] approval=approved"));
+}
+
+#[test]
 fn worktrees_share_knowledge_but_not_evidence() {
     let temp = tempdir().unwrap();
     let repo = temp.path().join("repo");
@@ -758,7 +820,10 @@ fn mcp_stdio_subprocess_round_trip() {
             "spec_record_decision",
             "spec_record_dead_end",
             "spec_trace",
-            "spec_why"
+            "spec_why",
+            "spec_verify",
+            "spec_audit",
+            "spec_close"
         ]
     );
 

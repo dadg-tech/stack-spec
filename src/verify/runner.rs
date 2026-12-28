@@ -62,6 +62,21 @@ pub struct VerifyOutcome {
     pub regression: RegressionDelta,
 }
 
+/// Render a verification outcome as one compact line.
+pub fn render_verify_text(outcome: &VerifyOutcome) -> String {
+    format!(
+        "@verify {} {} phase={} passed={} exit={} duration_ms={} regression={} executor={}",
+        outcome.check.id,
+        outcome.ac_code.as_deref().unwrap_or("-"),
+        outcome.check.phase,
+        outcome.check.passed,
+        outcome.check.exit_code,
+        outcome.check.duration_ms,
+        outcome.regression.as_str(),
+        outcome.check.executor
+    )
+}
+
 fn resolve_ac(
     store: &Store,
     spec_id: &str,

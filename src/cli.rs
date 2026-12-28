@@ -65,6 +65,8 @@ pub enum Command {
     Close(CloseArgs),
     /// Approve a spec's verification commands (interactive; run by a person)
     Approve(ApproveArgs),
+    /// List specs with their status and whether they await approval
+    List(ListArgs),
     /// Claude Code PreToolUse hook: reads the call from stdin and reports
     /// dead ends and guards for the file
     Hook,
@@ -74,6 +76,13 @@ pub enum Command {
     Promote(PromoteArgs),
     /// Render a self-contained HTML report with an inline SVG Decision DAG
     Render(RenderArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Include closed and archived specs
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]
@@ -365,6 +374,14 @@ impl Cli {
                     Ok(verify::render_close_text(&result))
                 }
             }
+            Command::List(args) => {
+                let projection = query::list(&store, args.all)?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&projection)?)
+                } else {
+                    Ok(projection.rendered)
+                }
+            }
             Command::Approve(args) => self.run_approve(&mut store, args),
             Command::Mcp => {
                 mcp::serve_stdio(&mut store)?;
@@ -451,17 +468,7 @@ impl Cli {
         if self.json {
             Ok(serde_json::to_string_pretty(&outcome)?)
         } else {
-            Ok(format!(
-                "@verify {} {} phase={} passed={} exit={} duration_ms={} regression={} executor={}",
-                outcome.check.id,
-                outcome.ac_code.as_deref().unwrap_or("-"),
-                outcome.check.phase,
-                outcome.check.passed,
-                outcome.check.exit_code,
-                outcome.check.duration_ms,
-                outcome.regression.as_str(),
-                outcome.check.executor
-            ))
+            Ok(verify::render_verify_text(&outcome))
         }
     }
 
