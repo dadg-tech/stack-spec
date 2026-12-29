@@ -1,14 +1,14 @@
 use crate::error::{Result, SpecError};
 use rusqlite::{Connection, TransactionBehavior};
 
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     match version {
         0..SCHEMA_VERSION => {
-            let steps = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
+            let steps = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
             for step in steps.iter().skip(version as usize) {
                 tx.execute_batch(step)?;
             }
@@ -22,6 +22,13 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         ))),
     }
 }
+
+/// Existing specs were created under mandatory approval and keep it.
+const SCHEMA_V4: &str = r#"
+ALTER TABLE specs ADD COLUMN approval_required INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE specs ADD COLUMN rev INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE specs ADD COLUMN brief TEXT;
+"#;
 
 const SCHEMA_V3: &str = r#"
 ALTER TABLE specs ADD COLUMN base_sha TEXT;

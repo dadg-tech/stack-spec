@@ -4,7 +4,8 @@ use crate::db::Store;
 use crate::error::{Result, SpecError};
 use crate::ir::sanitize;
 use crate::model::{Check, CheckExecutor, CheckPhase, Completion, Spec};
-use crate::verify::approval::is_approved;
+use crate::task;
+use crate::verify::approval::{is_approved, is_manual, is_trusted_contract};
 use crate::verify::digest::refresh_staleness;
 use crate::verify::git::{GitReport, inspect_git};
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,8 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditExceptionKind {
+    /// The task description still has gaps.
+    Incomplete,
     Unapproved,
     Fail,
     Stale,
@@ -23,6 +26,7 @@ pub enum AuditExceptionKind {
 impl AuditExceptionKind {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Incomplete => "incomplete",
             Self::Unapproved => "unapproved",
             Self::Fail => "fail",
             Self::Stale => "stale",
@@ -146,13 +150,16 @@ pub fn audit(
             ),
             (Some(recorded), Some(_)) if git.base_sha.as_ref() != Some(recorded) => {
                 warnings.push(format!(
-                    "scope checked against an overridden base; approval recorded {recorded}"
+                    "scope checked against an overridden base; the spec recorded {recorded}"
                 ));
             }
             _ => {}
         }
     }
-    let unapproved = if is_approved(&spec, &acs)? {
+    let unapproved = if is_trusted_contract(&spec, &acs)? {
+        if !is_approved(&spec, &acs)? {
+            warnings.push("unapproved: no person reviewed the test commands".to_string());
+        }
         None
     } else {
         let message = if spec.approved_digest.is_some() {
@@ -223,7 +230,9 @@ pub fn audit(
         let already_classified = latest
             .map(|check| check.stale || !check.passed)
             .unwrap_or(false);
-        if !already_classified && !proven {
+        if !already_classified && !proven && is_manual(&spec, ac) {
+            warnings.push(format!("{} is checked by hand and has no proof", sanitize(&ac.code)));
+        } else if !already_classified && !proven {
             unproven.push(AuditException {
                 kind: AuditExceptionKind::Unproven,
                 ac_id: Some(ac.id.clone()),
@@ -308,9 +317,17 @@ pub fn audit(
         });
     }
 
-    let mut exceptions = Vec::with_capacity(
-        1 + fails.len() + stales.len() + unproven.len() + out_of_scope.len(),
-    );
+    let mut exceptions: Vec<AuditException> = task::gaps(&spec, &acs)
+        .into_iter()
+        .map(|message| AuditException {
+            kind: AuditExceptionKind::Incomplete,
+            ac_id: None,
+            ac_code: None,
+            check_id: None,
+            path: None,
+            message,
+        })
+        .collect();
     exceptions.extend(unapproved);
     exceptions.extend(fails);
     exceptions.extend(stales);

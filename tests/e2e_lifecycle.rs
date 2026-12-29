@@ -230,6 +230,70 @@ fn mcp_runs_only_approved_commands_and_keeps_the_close_gate() {
 }
 
 #[test]
+fn a_task_is_specified_once_and_closed_without_a_person() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "one").unwrap();
+    git(&repo, &["init", "-q"]);
+    commit_all(&repo);
+    let db = temp.path().join("specs.sqlite");
+    let put = |text: &str| {
+        let file = temp.path().join("task.txt");
+        fs::write(&file, text).unwrap();
+        run_ok(&repo, &db, &["put", file.to_str().unwrap()])
+    };
+
+    assert!(run_ok(&repo, &db, &["find", "greeting", "file"]).starts_with("@none"));
+    let draft = "@spec greet feature\ngoal: greeting file exists\nin: src/**\n\
+        opt A*: write it | simplest\nac 1: exists | test: echo checked; test -f src/hi.txt\n\
+        ac 2: reads well | test: manual\nask: which language?";
+    assert!(put(draft).contains("[draft] feature rev=1\ngap: unanswered: which language?"));
+    let card = audit_fails(&repo, &db, &["audit", "greet"]);
+    assert!(card.contains("@exception incomplete"), "{card}");
+
+    // Answering the question makes it ready, and later agents find it.
+    let answered = draft.replace("feature", "feature rev=1").replace("\nask: which language?", "");
+    assert_eq!(put(&answered).trim(), "@spec greet [ready] feature rev=2");
+    assert!(run_ok(&repo, &db, &["find", "greeting"]).starts_with("@spec greet [ready]"));
+    assert!(run_ok(&repo, &db, &["list"]).contains("approval=optional"));
+
+    // MCP must not become a shell for commands nobody approved.
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "spec_verify", "arguments": { "spec_id": "greet", "ac": "1" } }
+    });
+    let mut child = Command::new(BIN)
+        .arg("--workspace").arg(&repo).arg("--db").arg(&db).arg("mcp")
+        .stdin(Stdio::piped()).stdout(Stdio::piped())
+        .spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let reply = child.wait_with_output().unwrap();
+    assert!(stdout(&reply).contains("only run from a shell"), "{}", stdout(&reply));
+
+    let verify = ["verify", "--spec", "greet", "--ac", "1"];
+    let failed = run_ok(&repo, &db, &verify);
+    assert!(failed.contains("passed=false") && failed.contains("--- stdout\nchecked"), "{failed}");
+    fs::write(repo.join("src/hi.txt"), "hi").unwrap();
+    commit_all(&repo);
+    run_ok(&repo, &db, &verify);
+    assert!(run_ok(&repo, &db, &["show", "greet"]).contains("ac 1 [passing]: exists"));
+    fs::write(repo.join("src/hi.txt"), "hello").unwrap();
+    assert!(run_ok(&repo, &db, &["show", "greet"]).contains("ac 1 [stale]"));
+    run_ok(&repo, &db, &verify);
+
+    // Commits made after the spec was written are still checked for scope.
+    fs::write(repo.join("stray.txt"), "").unwrap();
+    commit_all(&repo);
+    assert!(audit_fails(&repo, &db, &["audit", "greet"]).contains("out_of_scope stray.txt"));
+    fs::remove_file(repo.join("stray.txt")).unwrap();
+
+    let closed = run_ok(&repo, &db, &["close", "greet", "--summary", "done"]);
+    assert!(closed.contains("@warning unapproved") && closed.contains("2 is checked by hand"), "{closed}");
+    assert!(run_ok(&repo, &db, &["find", "greeting"]).contains("[closed]"));
+}
+
+#[test]
 fn worktrees_share_knowledge_but_not_evidence() {
     let temp = tempdir().unwrap();
     let repo = temp.path().join("repo");
@@ -815,6 +879,9 @@ fn mcp_stdio_subprocess_round_trip() {
     assert_eq!(
         names,
         vec![
+            "spec_find",
+            "spec_put",
+            "spec_show",
             "spec_init",
             "spec_guardrails",
             "spec_record_decision",

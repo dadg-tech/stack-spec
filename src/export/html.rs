@@ -132,6 +132,7 @@ pub fn render_html(
 
 fn exception_label(kind: verify::AuditExceptionKind) -> &'static str {
     match kind {
+        verify::AuditExceptionKind::Incomplete => "incomplete",
         verify::AuditExceptionKind::Unapproved => "unapproved",
         verify::AuditExceptionKind::Fail => "fail",
         verify::AuditExceptionKind::Stale => "stale",
@@ -568,7 +569,7 @@ main { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column;
 .exception-unproven { border-left-color: #0969da; }
 .exception-out-of-scope { border-left-color: #8250df; }
 .badge { display: inline-block; font-size: 0.75rem; font-weight: 600; padding: 1px 7px; border-radius: 999px; background: #eaeef2; color: #24292f; margin-right: 4px; }
-.badge-unapproved { background: #ffebe9; color: #cf222e; }
+.badge-incomplete, .badge-unapproved { background: #ffebe9; color: #cf222e; }
 .badge-fail { background: #ffebe9; color: #cf222e; }
 .badge-stale { background: #fff8c5; color: #7d4e00; }
 .badge-unproven { background: #ddf4ff; color: #0969da; }

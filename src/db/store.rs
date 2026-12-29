@@ -1,5 +1,6 @@
 use crate::db::{paths, schema};
 use crate::error::{Result, SpecError};
+use crate::ir::sanitize;
 use crate::model::{
     AcStatus, AcceptanceCriterion, Check, CheckPhase, Completion, Constraint,
     DeadEnd, Decision, Edge, EdgeKind, FtsHit, Spec, SpecStatus, new_id, now_unix,
@@ -8,6 +9,7 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::thread;
@@ -19,7 +21,7 @@ const FTS_AC: &str = "acceptance_criterion";
 const FTS_DECISION: &str = "decision";
 const FTS_DEAD_END: &str = "dead_end";
 
-const SPEC_COLUMNS: &str = "id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at, approved_at, approved_digest, base_sha";
+const SPEC_COLUMNS: &str = "id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at, approved_at, approved_digest, base_sha, approval_required, rev, brief";
 const CONSTRAINT_COLUMNS: &str = "id, spec_id, kind, statement, scope_globs, priority, t_valid, t_invalid, created_at";
 const AC_COLUMNS: &str = "id, spec_id, code, description, verification_cmd, status, t_valid, t_invalid, created_at, updated_at, watched_paths";
 const CHECK_COLUMNS: &str = "id, spec_id, ac_id, phase, command, exit_code, passed, duration_ms, input_digest, watched_paths, executor, stale, stdout_excerpt, stderr_excerpt, timestamp, workspace";
@@ -132,6 +134,141 @@ impl Store {
         Ok(())
     }
 
+    /// Create a spec, or replace the one at revision `rev`, in a single
+    /// transaction. Rules and criteria that didn't change keep their ids and
+    /// evidence; the others are invalidated, not deleted.
+    pub(crate) fn put_spec(
+        &mut self,
+        spec: &Spec,
+        constraints: &[Constraint],
+        acs: &[AcceptanceCriterion],
+        rev: Option<i64>,
+    ) -> Result<()> {
+        let id = &spec.id;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<(i64, String)> = tx
+            .query_row("SELECT rev, status FROM specs WHERE id = ?1", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        match (&stored, rev) {
+            (None, None) => insert_spec(&tx, spec, self.workspace.as_deref())?,
+            (None, Some(_)) => return Err(SpecError::NotFound(format!("spec {id}"))),
+            (Some((_, status)), _) if !matches!(status.as_str(), "draft" | "active") => {
+                return Err(SpecError::InvalidInput(format!(
+                    "spec {id} is {status}; use a new id"
+                )));
+            }
+            (Some((current, _)), None) => {
+                return Err(SpecError::InvalidInput(format!(
+                    "spec {id} already exists; to change it, edit the output of `show {id}` (rev={current})"
+                )));
+            }
+            (Some((current, _)), Some(rev)) if *current != rev => {
+                return Err(SpecError::InvalidInput(format!(
+                    "spec {id} changed since rev={rev} and is now rev={current}; run `show {id}` and reapply your edit"
+                )));
+            }
+            (Some(_), Some(_)) => {
+                // Requiring approval is a person's call, so edits can't drop it.
+                tx.execute(
+                    "UPDATE specs SET title = ?1, goal = ?2, status = ?3, scope_allow = ?4, scope_modify = ?5, scope_forbid = ?6, kb_refs = ?7, symbol_refs = ?8, brief = ?9, approval_required = MAX(approval_required, ?10), updated_at = ?11, rev = rev + 1 WHERE id = ?12",
+                    params![
+                        spec.title,
+                        spec.goal,
+                        spec.status.as_str(),
+                        encode_strings(&spec.scope_allow)?,
+                        encode_strings(&spec.scope_modify)?,
+                        encode_strings(&spec.scope_forbid)?,
+                        encode_strings(&spec.kb_refs)?,
+                        encode_strings(&spec.symbol_refs)?,
+                        encode_brief(spec)?,
+                        spec.approval_required,
+                        now_unix(),
+                        id,
+                    ],
+                )?;
+                index_spec(&tx, spec)?;
+            }
+        }
+
+        let now = now_unix();
+        let mut old_rules = load_active_constraints(&tx, id)?;
+        for rule in constraints {
+            let known = old_rules.iter().position(|old| {
+                old.kind == rule.kind
+                    && sanitize(&old.statement) == sanitize(&rule.statement)
+                    && old.scope_globs == rule.scope_globs
+            });
+            match known {
+                Some(index) => drop(old_rules.swap_remove(index)),
+                None => insert_constraint(&tx, rule)?,
+            }
+        }
+        for old in old_rules {
+            tx.execute("UPDATE constraints SET t_invalid = ?1 WHERE id = ?2", params![now, old.id])?;
+            delete_fts(&tx, FTS_CONSTRAINT, &old.id)?;
+        }
+
+        // `show` prints one line per field, so compare what it would print.
+        let line = |command: &Option<String>| command.as_deref().map(sanitize);
+        let mut old_acs = load_active_acs(&tx, id)?;
+        for ac in acs {
+            let known = old_acs.iter().position(|old| {
+                old.code == ac.code && sanitize(&old.description) == sanitize(&ac.description)
+            });
+            let Some(index) = known else {
+                insert_ac(&tx, ac)?;
+                continue;
+            };
+            let mut old = old_acs.swap_remove(index);
+            if line(&old.verification_cmd) != line(&ac.verification_cmd)
+                || old.watched_paths != ac.watched_paths
+            {
+                old.verification_cmd = ac.verification_cmd.clone();
+                old.watched_paths = ac.watched_paths.clone();
+                update_contract(&tx, &old, now)?;
+            }
+        }
+        for old in old_acs {
+            tx.execute(
+                "UPDATE acceptance_criteria SET t_invalid = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, old.id],
+            )?;
+            delete_fts(&tx, FTS_AC, &old.id)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ids of specs whose text or records contain at least half of the words
+    /// in `query`, best match first. Descriptions of one task rarely share
+    /// every word.
+    pub fn search_specs(&self, query: &str, limit: usize) -> Result<Vec<String>> {
+        let words: Vec<&str> = query
+            .split_whitespace()
+            .filter(|word| word.contains(char::is_alphanumeric))
+            .collect();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT spec_id FROM search_fts WHERE search_fts MATCH ?1")?;
+        let mut hits: BTreeMap<String, usize> = BTreeMap::new();
+        for word in &words {
+            let ids = stmt.query_map([escape_fts_query(word)], |row| row.get(0))?;
+            for id in ids {
+                *hits.entry(id?).or_default() += 1;
+            }
+        }
+        let mut ranked: Vec<_> = hits
+            .into_iter()
+            .filter(|(_, count)| count * 2 >= words.len())
+            .collect();
+        ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        Ok(ranked.into_iter().take(limit).map(|(id, _)| id).collect())
+    }
+
     pub fn get_spec(&self, id: &str) -> Result<Spec> {
         let mut stmt = self
             .conn
@@ -213,12 +350,7 @@ impl Store {
     }
 
     pub fn list_active_constraints(&self, spec_id: &str) -> Result<Vec<Constraint>> {
-        self.query_constraints(
-            &format!(
-                "SELECT {CONSTRAINT_COLUMNS} FROM constraints WHERE spec_id = ?1 AND t_invalid IS NULL ORDER BY priority ASC, id ASC"
-            ),
-            spec_id,
-        )
+        load_active_constraints(&self.conn, spec_id)
     }
 
     pub fn list_all_constraints(&self, spec_id: &str) -> Result<Vec<Constraint>> {
@@ -305,21 +437,10 @@ impl Store {
             {
                 continue;
             }
-            tx.execute(
-                "UPDATE acceptance_criteria SET verification_cmd = ?1, watched_paths = ?2, status = ?3, updated_at = ?4 WHERE id = ?5",
-                params![
-                    ac.verification_cmd,
-                    encode_strings(&ac.watched_paths)?,
-                    AcStatus::Pending.as_str(),
-                    now,
-                    ac.id
-                ],
-            )?;
-            tx.execute("UPDATE checks SET stale = 1, recoverable = 0 WHERE ac_id = ?1", [&ac.id])?;
-            index_ac(&tx, ac)?;
+            update_contract(&tx, ac, now)?;
         }
         let changed = tx.execute(
-            "UPDATE specs SET approved_at = ?1, approved_digest = ?2, updated_at = ?1, base_sha = COALESCE(base_sha, ?4) WHERE id = ?3",
+            "UPDATE specs SET approved_at = ?1, approved_digest = ?2, updated_at = ?1, rev = rev + 1, base_sha = COALESCE(base_sha, ?4) WHERE id = ?3",
             params![now, digest, spec_id, base_sha],
         )?;
         if changed == 0 {
@@ -935,6 +1056,18 @@ fn load_checks(conn: &Connection, spec_id: &str, workspace: Option<&str>) -> Res
     Ok(checks)
 }
 
+fn load_active_constraints(conn: &Connection, spec_id: &str) -> Result<Vec<Constraint>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CONSTRAINT_COLUMNS} FROM constraints WHERE spec_id = ?1 AND t_invalid IS NULL ORDER BY priority ASC, id ASC"
+    ))?;
+    let mut rows = stmt.query([spec_id])?;
+    let mut constraints = Vec::new();
+    while let Some(row) = rows.next()? {
+        constraints.push(row_to_constraint(row)?);
+    }
+    Ok(constraints)
+}
+
 fn load_active_acs(conn: &Connection, spec_id: &str) -> Result<Vec<AcceptanceCriterion>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {AC_COLUMNS} FROM acceptance_criteria WHERE spec_id = ?1 AND t_invalid IS NULL ORDER BY code ASC, id ASC"
@@ -1189,7 +1322,7 @@ fn insert_dead_end(tx: &Transaction<'_>, dead_end: &DeadEnd) -> Result<()> {
 
 fn insert_spec(tx: &Transaction<'_>, spec: &Spec, workspace: Option<&str>) -> Result<()> {
     tx.execute(
-        "INSERT INTO specs (id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at, workspace) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO specs (id, title, goal, status, scope_allow, scope_modify, scope_forbid, kb_refs, symbol_refs, created_at, updated_at, workspace, base_sha, approval_required, rev, brief) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             spec.id,
             spec.title,
@@ -1203,10 +1336,46 @@ fn insert_spec(tx: &Transaction<'_>, spec: &Spec, workspace: Option<&str>) -> Re
             spec.created_at,
             spec.updated_at,
             workspace,
+            spec.base_sha,
+            spec.approval_required,
+            spec.rev,
+            encode_brief(spec)?,
         ],
     )?;
-    replace_fts(tx, FTS_SPEC, &spec.id, &spec.id, &spec.title, &spec.goal)?;
-    Ok(())
+    index_spec(tx, spec)
+}
+
+fn encode_brief(spec: &Spec) -> Result<Option<String>> {
+    Ok(spec.brief.as_ref().map(serde_json::to_string).transpose()?)
+}
+
+fn index_spec(tx: &Transaction<'_>, spec: &Spec) -> Result<()> {
+    let mut body = vec![spec.goal.as_str()];
+    if let Some(brief) = &spec.brief {
+        body.push(&spec.id);
+        body.extend(brief.source.as_deref());
+        body.extend(brief.now.iter().map(String::as_str));
+        body.extend(brief.options.iter().map(|option| option.text.as_str()));
+        body.extend(brief.questions.iter().map(String::as_str));
+    }
+    replace_fts(tx, FTS_SPEC, &spec.id, &spec.id, &spec.title, &body.join("\n"))
+}
+
+/// Store a criterion's command and watched paths. Evidence gathered under a
+/// different contract becomes stale in every checkout.
+fn update_contract(tx: &Transaction<'_>, ac: &AcceptanceCriterion, now: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE acceptance_criteria SET verification_cmd = ?1, watched_paths = ?2, status = ?3, updated_at = ?4 WHERE id = ?5",
+        params![
+            ac.verification_cmd,
+            encode_strings(&ac.watched_paths)?,
+            AcStatus::Pending.as_str(),
+            now,
+            ac.id
+        ],
+    )?;
+    tx.execute("UPDATE checks SET stale = 1, recoverable = 0 WHERE ac_id = ?1", [&ac.id])?;
+    index_ac(tx, ac)
 }
 
 fn entity_belongs_to_spec(
@@ -1267,6 +1436,12 @@ fn row_to_spec(row: &Row<'_>) -> Result<Spec> {
         approved_at: row.get(11)?,
         approved_digest: row.get(12)?,
         base_sha: row.get(13)?,
+        approval_required: row.get(14)?,
+        rev: row.get(15)?,
+        brief: row
+            .get::<_, Option<String>>(16)?
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?,
     })
 }
 

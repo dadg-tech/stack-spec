@@ -43,6 +43,9 @@ fn sample_spec() -> Spec {
         approved_at: None,
         approved_digest: None,
         base_sha: None,
+        approval_required: true,
+        rev: 1,
+        brief: None,
     }
 }
 

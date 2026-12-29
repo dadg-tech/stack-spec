@@ -2,16 +2,45 @@
 
 # stack-spec
 
-`stack-spec` is a local, single-binary spec and verification engine for agentic coding workflows. It stores specs, guardrails, acceptance criteria, decisions, dead ends, and verification evidence in SQLite, renders compact token-budgeted IR, audits work against real check evidence and Git scope, and exports HTML reports and Markdown for `local-kb` promotion.
+`stack-spec` is a local, single-binary spec and verification engine for agentic coding workflows. Agents describe a task before starting it, in a compact format meant for them, not people. It stores specs, guardrails, acceptance criteria, decisions, dead ends, and verification evidence in SQLite, renders compact token-budgeted IR, audits work against real check evidence and Git scope, and exports HTML reports and Markdown for `local-kb` promotion.
+
+## Task specs
+
+`find` looks for a task by issue key or a few words. When nothing matches, it prints a template, so the agent studies the task, fills the template in, and stores it with `put`:
+
+```text
+@spec retry-dup bug
+src: PROJ-123
+goal: retry after timeout => exactly 1 charge
+now: pay/retry.rs:88 resends without idempotency key
+in: src/pay/**, tests/pay/**
+out: refunds
+must: public API unchanged
+opt A*: key=order_id+attempt_group | provider supports it
+opt B: dedupe by amount | rejected: breaks legit repeats
+ac 1: retry after timeout => 1 charge | test: cargo test retry_once
+ac 2: receipt looks right | test: manual
+```
+
+```bash
+stack-spec find PROJ-123        # the spec, or a template
+stack-spec put < task.txt       # stores it and lists gaps
+stack-spec show retry-dup       # same format, plus evidence state
+```
+
+- A spec stays `draft` while it has gaps: an open `ask`, no chosen `opt`, a criterion without a test, or a bug without `now`.
+- To change a spec, edit the output of `show` and `put` it back. Its `rev` must still be current, so agents can't overwrite each other.
+- `watch` defaults to the paths in `in`. Input is limited to 4000 characters.
+- Approval is optional for these specs, and audits warn that nobody reviewed the tests. Add `approval: required` for risky work; edits can't remove it. Specs created with `init` always need approval.
 
 ## Architecture invariants
 
-- **Evidence over claims:** a person approves each criterion's command and watched paths. Only `stack-spec` running that exact contract proves the criterion; any other check is recorded as `agent_reported`. Changing the contract revokes approval.
+- **Evidence over claims:** a criterion's command and watched paths are part of the spec, and a person approves them where approval is required. Only `stack-spec` running that exact contract proves the criterion; any other check is recorded as `agent_reported`. Changing the contract revokes approval and makes earlier evidence stale.
 - **Staleness is live:** checks pin BLAKE3 digests of watched paths; when inputs change, audit marks them `stale` until re-verified.
 - **Bi-temporal history:** superseding decisions, dead ends, and guards preserves invalidated records with validity timestamps.
 - **Closing is gated:** `close` refuses a failing audit. `--force` overrides it and is recorded with the completion.
 - **Shared knowledge, local evidence:** all worktrees of a repository share specs, decisions, and dead ends. A check only counts in the checkout it ran in.
-- **Exceptions first:** audits report `unapproved`, `fail`, `stale`, `unproven`, and `out_of_scope` before metrics.
+- **Exceptions first:** audits report `incomplete`, `unapproved`, `fail`, `stale`, `unproven`, and `out_of_scope` before metrics.
 - **Local and portable:** one SQLite database per repository, or per subdirectory when `--workspace` points at one (or `--db`), zero network calls, zero `unsafe`.
 
 ## CLI usage
@@ -51,20 +80,23 @@ Global flags: `--workspace <dir>`, `--db <path>`, `--json`.
 
 ## Trust model
 
-The first approval records the checked-out commit. Audits check every change since then for scope, committed or not. After rebasing onto a newer base, pass `--base <branch>` so upstream commits aren't counted; the audit notes that the base was overridden.
+`put`, or the first approval of an `init` spec, records the checked-out commit. Audits check every change since then for scope, committed or not. After rebasing onto a newer base, pass `--base <branch>` so upstream commits aren't counted; the audit notes that the base was overridden.
 
 Approval needs an interactive terminal and a typed confirmation, and is not available over MCP. `approve` also accepts `--ac-cmd` and `--ac-watch` to fill in or replace a criterion's contract; replacing one makes its earlier evidence stale.
 
 `audit` warns when a criterion was never seen failing, because its check may not exercise the change. Run `--phase baseline` before editing to avoid that.
 
-This stops an agent from proving its own work with a check it picked. It is not a security boundary: a process running as your user can fake a terminal, edit the SQLite file, or weaken the tests an approved command runs. Review test changes, and use CI where you need isolation.
+Required approval stops an agent from proving its own work with a check it picked. It is not a security boundary: a process running as your user can fake a terminal, edit the SQLite file, or weaken the tests an approved command runs. Review test changes, and use CI where you need isolation.
 
 Databases from before approval existed are migrated in place. Their checks become `agent_reported`, because callers could label them as trusted. A database keyed by a worktree path is not merged into the shared one; open it with `--db`.
 
 ## MCP server
 
-`stack-spec mcp` serves newline-delimited JSON-RPC 2.0 over stdio with nine tools:
+`stack-spec mcp` serves newline-delimited JSON-RPC 2.0 over stdio with twelve tools:
 
+- `spec_find`
+- `spec_put`
+- `spec_show`
 - `spec_init`
 - `spec_guardrails`
 - `spec_record_decision`
@@ -75,7 +107,7 @@ Databases from before approval existed are migrated in place. Their checks becom
 - `spec_audit`
 - `spec_close`
 
-`spec_verify` only runs approved commands, so an agent can't use it as a shell. `spec_close` has no way to force.
+`spec_verify` only runs commands a person approved, even where approval is optional, so an agent can't use it as a shell. `spec_close` has no way to force.
 
 ## Claude Code hook
 
