@@ -1,5 +1,6 @@
 //! Command-line interface and dispatch for `stack-spec`.
 
+use crate::context;
 use crate::db::Store;
 use crate::error::{Result, SpecError};
 use crate::export;
@@ -46,7 +47,11 @@ pub enum Command {
     Find(FindArgs),
     /// Store a task spec, or replace the revision named in its header
     Put(PutArgs),
-    /// Print a task spec in the format `put` accepts
+    /// Print what applies to the given files: the current task, its rules and
+    /// open criteria, and what earlier work learned
+    Context(ContextArgs),
+    /// Print a task spec in the format `put` accepts, a criterion as
+    /// SPEC/CODE, or any record by the start of its id
     Show(ShowArgs),
     /// Create a new specification, optionally with initial guards and ACs
     Init(InitArgs),
@@ -101,8 +106,19 @@ pub struct PutArgs {
 
 #[derive(Debug, Args)]
 pub struct ShowArgs {
-    #[arg(value_name = "SPEC_ID")]
-    pub spec_id: String,
+    #[arg(value_name = "ID", required = true)]
+    pub ids: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ContextArgs {
+    #[arg(value_name = "PATHS")]
+    pub paths: Vec<String>,
+    #[arg(long = "spec")]
+    pub spec: Option<String>,
+    /// Token limit; required lines that don't fit are reported
+    #[arg(long = "budget", default_value_t = context::DEFAULT_TOKENS)]
+    pub budget: usize,
 }
 
 #[derive(Debug, Args)]
@@ -344,11 +360,33 @@ impl Cli {
                 }
             }
             Command::Show(args) => {
-                let view = task::show(&mut store, &self.workspace, &args.spec_id)?;
-                if self.json {
-                    Ok(serde_json::to_string_pretty(&view)?)
+                let shown = args
+                    .ids
+                    .iter()
+                    .map(|id| task::show_any(&mut store, &self.workspace, id))
+                    .collect::<Result<Vec<_>>>()?;
+                if !self.json {
+                    let texts: Vec<_> = shown.into_iter().map(|item| item.rendered).collect();
+                    Ok(texts.join("\n\n"))
+                } else if let [item] = &shown[..] {
+                    Ok(serde_json::to_string_pretty(&item.data)?)
                 } else {
-                    Ok(view.rendered)
+                    let data: Vec<_> = shown.into_iter().map(|item| item.data).collect();
+                    Ok(serde_json::to_string_pretty(&data)?)
+                }
+            }
+            Command::Context(args) => {
+                let found = context::context(
+                    &mut store,
+                    &self.workspace,
+                    args.spec.as_deref(),
+                    &args.paths,
+                    args.budget,
+                )?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&found)?)
+                } else {
+                    Ok(found.rendered)
                 }
             }
             Command::Init(args) => self.run_init(&mut store, args),
@@ -532,7 +570,7 @@ impl Cli {
     }
 
     fn bench_output(&self) -> Result<String> {
-        let report = run_benchmark();
+        let report = run_benchmark()?;
         if self.json {
             Ok(serde_json::to_string_pretty(&report)?)
         } else {
@@ -609,7 +647,7 @@ impl Cli {
         decision.kb_refs = args.kb.clone();
         decision.symbol_refs = args.symbol.clone();
         match &args.supersedes {
-            Some(old_id) => store.supersede_decision(old_id, &decision)?,
+            Some(old) => store.supersede_decision(&store.resolve_record(old)?.0, &decision)?,
             None => store.record_decision(&decision)?,
         }
         if self.json {
@@ -629,7 +667,7 @@ impl Cli {
         dead_end.scope_globs = args.glob.clone();
         dead_end.evidence_check_id = args.check.clone();
         match &args.supersedes {
-            Some(old_id) => store.supersede_dead_end(old_id, &dead_end)?,
+            Some(old) => store.supersede_dead_end(&store.resolve_record(old)?.0, &dead_end)?,
             None => store.record_dead_end(&dead_end)?,
         }
         if self.json {

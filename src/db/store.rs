@@ -280,6 +280,29 @@ impl Store {
         }
     }
 
+    /// Full id and spec of the record whose id is, or starts with, `prefix`.
+    pub fn resolve_record(&self, prefix: &str) -> Result<(String, String)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, spec_id FROM (
+                 SELECT id, spec_id FROM decisions UNION ALL SELECT id, spec_id FROM dead_ends
+                 UNION ALL SELECT id, spec_id FROM constraints UNION ALL SELECT id, spec_id FROM checks
+                 UNION ALL SELECT id, spec_id FROM acceptance_criteria)
+             WHERE substr(id, 1, length(?1)) = ?1 ORDER BY id = ?1 DESC, id LIMIT 2",
+        )?;
+        let mut found = stmt
+            .query_map([prefix], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        if prefix.is_empty() || found.is_empty() {
+            return Err(SpecError::NotFound(format!("spec or record {prefix:?}")));
+        }
+        if found.len() > 1 && found[0].0 != prefix {
+            return Err(SpecError::InvalidInput(format!(
+                "{prefix:?} matches several records; use more of the id"
+            )));
+        }
+        Ok(found.swap_remove(0))
+    }
+
     pub fn list_specs(&self) -> Result<Vec<Spec>> {
         let mut stmt = self
             .conn

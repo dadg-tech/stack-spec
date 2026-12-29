@@ -32,7 +32,7 @@ pub struct GuardrailsProjection {
 /// Specs this checkout is working on: its own active ones, or else its own
 /// drafts. When it has none, for example in a fresh worktree, fall back to
 /// every active or draft spec in the repository.
-fn current_specs(all: &[Spec], local: Option<Vec<String>>) -> Vec<Spec> {
+pub(crate) fn current_specs(all: &[Spec], local: Option<Vec<String>>) -> Vec<Spec> {
     let pick = |status: SpecStatus, local: Option<&[String]>| -> Vec<Spec> {
         all.iter()
             .filter(|spec| spec.status == status)

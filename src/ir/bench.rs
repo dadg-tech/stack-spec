@@ -2,11 +2,17 @@
 //! style PRD + ADR + task documents rendered from the same fixture.
 
 use super::{count_tokens, render_compact};
+use crate::context::{DEFAULT_TOKENS, context};
+use crate::db::Store;
+use crate::error::Result;
 use crate::model::{
     AcStatus, AcceptanceCriterion, Check, CheckPhase, Constraint, ConstraintKind, DeadEnd,
     Decision, Spec, SpecStatus,
 };
+use crate::task;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchReport {
@@ -15,6 +21,63 @@ pub struct BenchReport {
     pub savings_pct: f64,
     pub compact_rendered: String,
     pub markdown_rendered: String,
+    pub retrieval: Vec<RetrievalRow>,
+}
+
+/// Cost of `context` for one file in a repository with `specs` finished tasks,
+/// a tenth of which touched that file's directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetrievalRow {
+    pub specs: usize,
+    pub context_tokens: usize,
+    /// Tokens of every spec printed in full, for comparison.
+    pub all_specs_tokens: usize,
+    /// Required lines that did not reach the agent.
+    pub missing_required: usize,
+    pub millis: f64,
+}
+
+fn measure_retrieval(specs: usize) -> Result<RetrievalRow> {
+    let mut store = Store::open_in_memory()?;
+    let mut all_specs_tokens = 0;
+    let mut add = |store: &mut Store, text: &str, status: SpecStatus| -> Result<()> {
+        let mut doc = task::parse(text)?;
+        doc.spec.status = status;
+        store.put_spec(&doc.spec, &doc.constraints, &doc.acceptance, None)?;
+        all_specs_tokens += count_tokens(text);
+        Ok(())
+    };
+    for index in 0..specs {
+        let area = if index % 10 == 0 { "auth".to_string() } else { format!("area{index}") };
+        let text = format!(
+            "@spec task-{index} feature\ngoal: behavior {index} works under load\nin: src/{area}/**\n\
+             must: keep the public API of module {index} stable\n\
+             opt A*: approach {index} with a transaction | simplest\n\
+             opt B: approach {index} with a cache | rejected: stale reads in case {index}\n\
+             ac 1: case {index} passes | test: cargo test case_{index}"
+        );
+        add(&mut store, &text, SpecStatus::Closed)?;
+    }
+    let current = "@spec current feature\ngoal: concurrent refresh is safe\nin: src/auth/**\n\
+        must: never store plaintext tokens\nmust@src/auth/**: rotate the token on use\n\
+        must@src/ui/**: no inline styles\nopt A*: row locking | transactional\n\
+        ac 1: reused token is rejected | test: cargo test reuse\n\
+        ac 2: parallel refresh issues one token | test: cargo test parallel";
+    add(&mut store, current, SpecStatus::Active)?;
+
+    let paths = ["src/auth/refresh.rs".to_string()];
+    let start = Instant::now();
+    let found =
+        context(&mut store, Path::new("."), Some("current"), &paths, DEFAULT_TOKENS)?;
+    let millis = start.elapsed().as_secs_f64() * 1000.0;
+    let missing = |line: &&String| !found.rendered.lines().any(|shown| shown == line.as_str());
+    Ok(RetrievalRow {
+        specs,
+        context_tokens: count_tokens(&found.rendered),
+        all_specs_tokens,
+        missing_required: found.required.iter().filter(missing).count(),
+        millis,
+    })
 }
 
 struct Fixture {
@@ -407,7 +470,7 @@ fn render_markdown_document(fixture: &Fixture) -> String {
 
 /// Run the benchmark comparing compact IR against verbose Markdown/Spec Kit
 /// style documentation rendered from the same fixture data.
-pub fn run_benchmark() -> BenchReport {
+pub fn run_benchmark() -> Result<BenchReport> {
     let fixture = sample_fixture();
     let summaries = fixture_summaries(&fixture);
     let compact_rendered = render_compact(
@@ -429,19 +492,30 @@ pub fn run_benchmark() -> BenchReport {
         (1.0 - compact_tokens as f64 / markdown_tokens as f64) * 100.0
     };
 
-    BenchReport {
+    let retrieval = [5, 50, 500].into_iter().map(measure_retrieval).collect::<Result<_>>()?;
+
+    Ok(BenchReport {
         compact_tokens,
         markdown_tokens,
         savings_pct,
         compact_rendered,
         markdown_rendered,
-    }
+        retrieval,
+    })
 }
 
 /// Human-readable benchmark summary for the CLI.
 pub fn render_bench_text(report: &BenchReport) -> String {
+    let mut retrieval =
+        "context for one file:\nspecs  tokens  all_specs  missing_required  ms".to_string();
+    for row in &report.retrieval {
+        retrieval.push_str(&format!(
+            "\n{:>5}  {:>6}  {:>9}  {:>16}  {:.1}",
+            row.specs, row.context_tokens, row.all_specs_tokens, row.missing_required, row.millis
+        ));
+    }
     format!(
-        "compact_ir: {} tokens\nmarkdown_spec_kit: {} tokens\nsavings: {:.1}%\n\n{}",
+        "compact_ir: {} tokens\nmarkdown_spec_kit: {} tokens\nsavings: {:.1}%\n\n{retrieval}\n\n{}",
         report.compact_tokens, report.markdown_tokens, report.savings_pct, report.compact_rendered
     )
 }
@@ -452,7 +526,7 @@ mod tests {
 
     #[test]
     fn compact_ir_is_much_smaller_than_markdown_and_within_range() {
-        let report = run_benchmark();
+        let report = run_benchmark().unwrap();
         assert!(
             (150..=350).contains(&report.compact_tokens),
             "compact tokens {} outside 150-350",
@@ -472,8 +546,17 @@ mod tests {
     }
 
     #[test]
+    fn context_stays_small_and_complete_as_history_grows() {
+        for row in run_benchmark().unwrap().retrieval {
+            // The notice about omitted lines may exceed the budget slightly.
+            assert!(row.context_tokens <= DEFAULT_TOKENS + 10, "{row:?}");
+            assert_eq!(row.missing_required, 0, "{row:?}");
+        }
+    }
+
+    #[test]
     fn report_renders_expected_sections() {
-        let report = run_benchmark();
+        let report = run_benchmark().unwrap();
         assert!(report.compact_rendered.contains("@spec spec-search"));
         assert!(report.compact_rendered.contains("@guard"));
         assert!(report.compact_rendered.contains("@ac AC-1"));
