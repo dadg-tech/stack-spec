@@ -134,8 +134,6 @@ pub fn audit(
     let checks = store.list_checks(spec_id)?;
     let git = inspect_git(workspace, &spec, base_ref.or(spec.base_sha.as_deref()))?;
 
-    let active_ids: Vec<&str> = acs.iter().map(|ac| ac.id.as_str()).collect();
-
     let mut fails: Vec<AuditException> = Vec::new();
     let mut stales: Vec<AuditException> = Vec::new();
     let mut unproven: Vec<AuditException> = Vec::new();
@@ -255,12 +253,9 @@ pub fn audit(
         if !is_non_baseline(check) || !check.executor.is_trusted() {
             continue;
         }
-        let linked_active = check
-            .ac_id
-            .as_deref()
-            .map(|id| active_ids.contains(&id))
-            .unwrap_or(false);
-        if linked_active {
+        // Checks of criteria are judged above; those of removed criteria are
+        // history.
+        if check.ac_id.is_some() {
             continue;
         }
         if let Some(existing) = standalone_latest

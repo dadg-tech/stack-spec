@@ -1,6 +1,6 @@
 use crate::db::{paths, schema};
 use crate::error::{Result, SpecError};
-use crate::ir::sanitize;
+use crate::ir::{command_line, sanitize};
 use crate::model::{
     AcStatus, AcceptanceCriterion, Check, CheckPhase, Completion, Constraint,
     DeadEnd, Decision, Edge, EdgeKind, FtsHit, Spec, SpecStatus, new_id, now_unix,
@@ -213,7 +213,7 @@ impl Store {
         }
 
         // `show` prints one line per field, so compare what it would print.
-        let line = |command: &Option<String>| command.as_deref().map(sanitize);
+        let line = |command: &Option<String>| command.as_deref().map(command_line);
         let mut old_acs = load_active_acs(&tx, id)?;
         for ac in acs {
             let known = old_acs.iter().position(|old| {
