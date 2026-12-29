@@ -152,7 +152,7 @@ fn parse_criterion(spec_id: &str, label: &str, value: &str) -> Result<ParsedCrit
 }
 
 /// Directory or file a glob starts from: `src/db/**` watches `src/db`.
-fn literal_prefix(glob: &str) -> String {
+pub(crate) fn literal_prefix(glob: &str) -> String {
     let normalized = scope::normalize_path(glob);
     let literal: Vec<&str> = normalized
         .split('/')
@@ -528,6 +528,7 @@ pub fn show_any(store: &mut Store, workspace: &Path, id: &str) -> Result<Shown> 
     }
 
     let (full, spec_id) = store.resolve_record(id)?;
+    refresh_staleness(store, &spec_id, workspace)?;
     let head = |replaced: bool| {
         format!("@record {full} spec={spec_id}{}", if replaced { " [replaced]" } else { "" })
     };
@@ -555,7 +556,10 @@ pub fn show_any(store: &mut Store, workspace: &Path, id: &str) -> Result<Shown> 
         lines.extend(check_lines(&item));
         return Ok(Shown { data: serde_json::to_value(&item)?, rendered: lines.join("\n") });
     }
-    if let Some(item) = store.list_all_acs(&spec_id)?.into_iter().find(|ac| ac.id == full) {
+    // Active criteria first: their status reflects this checkout.
+    let mut acs = store.list_active_acs(&spec_id)?;
+    acs.extend(store.list_all_acs(&spec_id)?);
+    if let Some(item) = acs.into_iter().find(|ac| ac.id == full) {
         let spec = store.get_spec(&spec_id)?;
         let rendered =
             format!("{}\n{}", head(item.t_invalid.is_some()), criterion_line(&spec, &item));
@@ -613,7 +617,7 @@ mod tests {
     use super::*;
     use crate::model::{Check, CheckExecutor, CheckPhase};
     use crate::verify::approval::approve;
-    use crate::verify::{AuditVerdict, audit};
+    use crate::verify::{AuditVerdict, audit, compute_input_digest};
     use tempfile::tempdir;
 
     const DOC: &str = "\
@@ -799,5 +803,31 @@ ask: -";
         assert!(get("retry-dup/9").is_err());
         assert!(get("dec-").unwrap_err().to_string().contains("several"));
         assert!(get("nope").is_err());
+    }
+
+    #[test]
+    fn evidence_shown_by_record_id_is_refreshed() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let mut store =
+            Store::open_in_memory().unwrap().with_workspace(dir.path()).unwrap();
+        let text = "@spec t chore\ngoal: g\nac 1: a | test: true | watch: a.txt";
+        let ac = put(&mut store, dir.path(), text).unwrap().acceptance.remove(0);
+        let digest = compute_input_digest(dir.path(), &ac.watched_paths).unwrap();
+        let mut check = Check::new("t", CheckPhase::After, "true", 0, true, 1, digest);
+        check.ac_id = Some(ac.id.clone());
+        check.executor = CheckExecutor::Harness;
+        check.watched_paths = ac.watched_paths.clone();
+        store.record_check(&check).unwrap();
+
+        let mut get = |id: &str| show_any(&mut store, dir.path(), id).unwrap().rendered;
+        assert!(get(&check.id).contains("passed") && get(&ac.id).contains("[passing]"));
+        std::fs::write(&file, "two").unwrap();
+        assert!(get(&check.id).contains("stale"));
+        std::fs::write(&file, "one").unwrap();
+        assert!(get(&ac.id).contains("[passing]"));
+        std::fs::write(&file, "two").unwrap();
+        assert!(get(&ac.id).contains("[stale]"));
     }
 }
