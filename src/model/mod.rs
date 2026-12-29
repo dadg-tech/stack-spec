@@ -195,6 +195,55 @@ pub struct Spec {
     /// Commit checked out at first approval. Audits compare against it, so
     /// committing a change doesn't hide it.
     pub base_sha: Option<String>,
+    /// Whether results only count once a person approved the contract.
+    pub approval_required: bool,
+    /// Incremented by every `put` and approval, so concurrent edits are caught.
+    pub rev: i64,
+    /// Present on specs written as a task document.
+    pub brief: Option<Brief>,
+}
+
+/// The parts of a task that inform the work but aren't enforced.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Brief {
+    pub kind: String,
+    /// Where the task came from, such as an issue key or link.
+    pub source: Option<String>,
+    /// Facts about the current behavior.
+    pub now: Vec<String>,
+    pub out: Vec<String>,
+    pub options: Vec<SolutionOption>,
+    /// Open questions; any of them keeps the spec in draft.
+    pub questions: Vec<String>,
+    /// Codes of criteria that a person or agent checks by hand.
+    pub manual: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SolutionOption {
+    pub id: String,
+    pub text: String,
+    pub why: String,
+    pub chosen: bool,
+    pub rejected: bool,
+}
+
+/// Split a comma-separated list. Commas inside `{a,b}` belong to the glob.
+pub(crate) fn split_globs(list: &str) -> Vec<String> {
+    split_glob_items(list).filter(|glob| !glob.is_empty()).collect()
+}
+
+fn split_glob_items(list: &str) -> impl Iterator<Item = String> + '_ {
+    let mut depth = 0usize;
+    list.split(move |ch| {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        ch == ',' && depth == 0
+    })
+    .map(|glob| glob.trim().to_string())
 }
 
 impl Spec {
@@ -215,6 +264,9 @@ impl Spec {
             approved_at: None,
             approved_digest: None,
             base_sha: None,
+            approval_required: true,
+            rev: 1,
+            brief: None,
         }
     }
 }
@@ -267,18 +319,7 @@ impl Constraint {
         };
         let mut constraint = Self::new(spec_id, kind.trim().parse()?, statement.trim(), 10);
         if let Some(globs) = globs {
-            let mut depth = 0usize;
-            constraint.scope_globs = globs
-                .split(|ch| {
-                    match ch {
-                        '{' => depth += 1,
-                        '}' => depth = depth.saturating_sub(1),
-                        _ => {}
-                    }
-                    ch == ',' && depth == 0
-                })
-                .map(|glob| glob.trim().to_string())
-                .collect();
+            constraint.scope_globs = split_glob_items(globs).collect();
             if constraint.scope_globs.iter().any(String::is_empty) {
                 return Err(SpecError::InvalidInput(format!("empty glob in guard {raw:?}")));
             }

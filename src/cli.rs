@@ -11,6 +11,7 @@ use crate::model::{
     Spec, SpecStatus,
 };
 use crate::query;
+use crate::task;
 use crate::verify::approval::{
     approve, render_contract, set_contract_entries, validate_contract,
 };
@@ -41,6 +42,12 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Look for a task's spec; prints a template when there is none
+    Find(FindArgs),
+    /// Store a task spec, or replace the revision named in its header
+    Put(PutArgs),
+    /// Print a task spec in the format `put` accepts
+    Show(ShowArgs),
     /// Create a new specification, optionally with initial guards and ACs
     Init(InitArgs),
     /// Show active guardrails relevant to the given workspace paths
@@ -76,6 +83,26 @@ pub enum Command {
     Promote(PromoteArgs),
     /// Render a self-contained HTML report with an inline SVG Decision DAG
     Render(RenderArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct FindArgs {
+    /// Words from the task, or its issue key
+    #[arg(value_name = "WORDS", required = true)]
+    pub words: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PutArgs {
+    /// File with the spec; reads stdin when omitted
+    #[arg(value_name = "FILE")]
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ShowArgs {
+    #[arg(value_name = "SPEC_ID")]
+    pub spec_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -292,6 +319,38 @@ impl Cli {
         }
         let mut store = self.open_store()?;
         match &self.command {
+            Command::Find(args) => {
+                let found = task::find(&store, &args.words.join(" "))?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&found)?)
+                } else {
+                    Ok(found.rendered)
+                }
+            }
+            Command::Put(args) => {
+                let text = match &args.file {
+                    Some(path) => fs::read_to_string(path)?,
+                    None => {
+                        let mut text = String::new();
+                        std::io::stdin().read_to_string(&mut text)?;
+                        text
+                    }
+                };
+                let view = task::put(&mut store, &self.workspace, &text)?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&view)?)
+                } else {
+                    Ok(task::render_put(&view))
+                }
+            }
+            Command::Show(args) => {
+                let view = task::show(&mut store, &self.workspace, &args.spec_id)?;
+                if self.json {
+                    Ok(serde_json::to_string_pretty(&view)?)
+                } else {
+                    Ok(view.rendered)
+                }
+            }
             Command::Init(args) => self.run_init(&mut store, args),
             Command::Guardrails(args) => {
                 let projection = query::guardrails(
@@ -468,7 +527,7 @@ impl Cli {
         if self.json {
             Ok(serde_json::to_string_pretty(&outcome)?)
         } else {
-            Ok(verify::render_verify_text(&outcome))
+            Ok(verify::render_verify_report(&outcome))
         }
     }
 

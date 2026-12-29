@@ -143,6 +143,8 @@ pub enum ApprovalState {
     Approved,
     /// Ready for a person to approve.
     Waiting,
+    /// Works without approval, and nobody has given it.
+    Optional,
     /// Approved before, but the contract has changed since.
     Changed,
     /// A criterion lacks a command or watched paths, or there are none.
@@ -154,6 +156,7 @@ impl ApprovalState {
         match self {
             Self::Approved => "approved",
             Self::Waiting => "waiting",
+            Self::Optional => "optional",
             Self::Changed => "changed",
             Self::Incomplete => "incomplete",
         }
@@ -194,7 +197,11 @@ pub fn list(store: &Store, all: bool) -> Result<ListProjection> {
         } else if spec.approved_digest.is_some() {
             ApprovalState::Changed
         } else if open && validate_contract(&spec, &acs).is_ok() {
-            ApprovalState::Waiting
+            if spec.approval_required {
+                ApprovalState::Waiting
+            } else {
+                ApprovalState::Optional
+            }
         } else {
             ApprovalState::Incomplete
         };

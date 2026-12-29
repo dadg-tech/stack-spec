@@ -8,4 +8,5 @@ pub mod mcp;
 pub mod model;
 pub mod query;
 pub mod scope;
+pub mod task;
 pub mod verify;

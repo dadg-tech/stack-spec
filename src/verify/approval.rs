@@ -52,6 +52,22 @@ pub fn is_approved(spec: &Spec, acs: &[AcceptanceCriterion]) -> Result<bool> {
     }
 }
 
+/// True when a run of the current contract counts as evidence. A spec that
+/// doesn't require approval trusts its own commands until a person approves
+/// them; after that, changes need approval again.
+pub fn is_trusted_contract(spec: &Spec, acs: &[AcceptanceCriterion]) -> Result<bool> {
+    if !spec.approval_required && spec.approved_digest.is_none() {
+        return Ok(true);
+    }
+    is_approved(spec, acs)
+}
+
+/// True when the criterion is meant to be checked by hand.
+pub fn is_manual(spec: &Spec, ac: &AcceptanceCriterion) -> bool {
+    ac.verification_cmd.is_none()
+        && spec.brief.as_ref().is_some_and(|brief| brief.manual.contains(&ac.code))
+}
+
 fn split_entry<'a>(flag: &str, raw: &'a str) -> Result<(&'a str, &'a str)> {
     raw.split_once(':')
         .map(|(code, value)| (code.trim(), value.trim()))
@@ -108,7 +124,7 @@ pub fn set_contract_entries(
 
 /// Watched paths are literal. A glob would hash as a missing file and the
 /// check would never go stale.
-fn reject_globs(code: &str, paths: &[String]) -> Result<()> {
+pub(crate) fn reject_globs(code: &str, paths: &[String]) -> Result<()> {
     match paths.iter().find(|path| path.contains(['*', '?'])) {
         Some(path) => Err(SpecError::InvalidInput(format!(
             "{code}: watched path {path:?} is a glob; name a file or directory instead"
@@ -132,6 +148,9 @@ pub fn validate_contract(spec: &Spec, acs: &[AcceptanceCriterion]) -> Result<()>
         )));
     }
     for ac in acs {
+        if is_manual(spec, ac) {
+            continue;
+        }
         if ac
             .verification_cmd
             .as_deref()
@@ -220,7 +239,7 @@ pub fn render_contract(spec: &Spec, acs: &[AcceptanceCriterion], workspace: &Pat
         let _ = writeln!(
             out,
             "  runs:    {}",
-            visible(ac.verification_cmd.as_deref().unwrap_or("-"))
+            visible(ac.verification_cmd.as_deref().unwrap_or("nothing (checked by hand)"))
         );
         for path in &ac.watched_paths {
             let missing = if workspace.join(path).exists() {

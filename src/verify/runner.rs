@@ -5,7 +5,7 @@ use crate::error::{Result, SpecError};
 use crate::model::{
     AcStatus, AcceptanceCriterion, Check, CheckExecutor, CheckPhase, now_unix,
 };
-use crate::verify::approval::is_approved;
+use crate::verify::approval::is_trusted_contract;
 use crate::verify::process::run_command;
 use crate::verify::digest::{compute_input_digest, normalize_watched_paths};
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,22 @@ fn compute_regression_delta(checks: &[Check], check: &Check) -> (Option<bool>, R
     (Some(baseline.passed), delta)
 }
 
+/// The outcome line, followed by the command's output when it failed.
+pub fn render_verify_report(outcome: &VerifyOutcome) -> String {
+    let mut text = render_verify_text(outcome);
+    if !outcome.check.passed {
+        for (name, excerpt) in [
+            ("stdout", &outcome.check.stdout_excerpt),
+            ("stderr", &outcome.check.stderr_excerpt),
+        ] {
+            if !excerpt.trim().is_empty() {
+                text.push_str(&format!("\n--- {name}\n{}", excerpt.trim_end()));
+            }
+        }
+    }
+    text
+}
+
 /// Execute a verification command, record the resulting check, update AC
 /// status where appropriate, and report the regression delta against the
 /// latest matching baseline.
@@ -163,7 +179,7 @@ pub fn verify(
         Some(ac) => {
             ac.verification_cmd.as_ref() == Some(&command)
                 && ac.watched_paths == watched_paths
-                && is_approved(&spec, &store.list_active_acs(&request.spec_id)?)?
+                && is_trusted_contract(&spec, &store.list_active_acs(&request.spec_id)?)?
         }
         None => false,
     };

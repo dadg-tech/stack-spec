@@ -11,7 +11,8 @@ use crate::model::{
     AcceptanceCriterion, CheckExecutor, CheckPhase, Constraint, DeadEnd, Decision, Spec, SpecStatus,
 };
 use crate::query;
-use crate::verify::approval::set_contract_entries;
+use crate::task;
+use crate::verify::approval::{is_approved, set_contract_entries};
 use crate::verify::{self, VerifyRequest};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -199,6 +200,9 @@ fn handle_tools_call(
     // Argument validation failures are JSON-RPC invalid params errors;
     // domain/storage failures are reported as MCP tool errors (`isError`).
     let execution = match name {
+        "spec_find" => tool_spec_find(store, &args),
+        "spec_put" => tool_spec_put(store, &args),
+        "spec_show" => tool_spec_show(store, &args),
         "spec_init" => tool_spec_init(store, &args),
         "spec_guardrails" => tool_spec_guardrails(store, &args),
         "spec_record_decision" => tool_spec_record_decision(store, &args),
@@ -305,6 +309,31 @@ fn opt_usize(
             "invalid params: {key} must be a non-negative integer"
         ))),
     }
+}
+
+fn tool_spec_find(
+    store: &mut Store,
+    args: &Map<String, Value>,
+) -> std::result::Result<String, ToolError> {
+    Ok(task::find(store, &param_str(args, "query")?)?.rendered)
+}
+
+fn tool_spec_put(
+    store: &mut Store,
+    args: &Map<String, Value>,
+) -> std::result::Result<String, ToolError> {
+    let text = param_str(args, "text")?;
+    let workspace = workspace_of(store);
+    Ok(task::render_put(&task::put(store, &workspace, &text)?))
+}
+
+fn tool_spec_show(
+    store: &mut Store,
+    args: &Map<String, Value>,
+) -> std::result::Result<String, ToolError> {
+    let spec_id = param_str(args, "spec_id")?;
+    let workspace = workspace_of(store);
+    Ok(task::show(store, &workspace, &spec_id)?.rendered)
 }
 
 fn tool_spec_init(
@@ -474,20 +503,16 @@ fn tool_spec_verify(
         executor: Some(CheckExecutor::Harness),
         timeout: Duration::from_secs(verify::DEFAULT_TIMEOUT_SECS),
     };
+    let spec = store.get_spec(&request.spec_id)?;
+    if !is_approved(&spec, &store.list_active_acs(&spec.id)?)? {
+        return Err(ToolError::Domain(format!(
+            "no person approved the commands of {}, so they only run from a shell: stack-spec verify --spec {} --ac CODE",
+            spec.id, spec.id
+        )));
+    }
     let workspace = workspace_of(store);
     let outcome = verify::verify(store, &workspace, &request)?;
-    let mut text = verify::render_verify_text(&outcome);
-    if !outcome.check.passed {
-        for (name, excerpt) in [
-            ("stdout", &outcome.check.stdout_excerpt),
-            ("stderr", &outcome.check.stderr_excerpt),
-        ] {
-            if !excerpt.trim().is_empty() {
-                text.push_str(&format!("\n--- {name}\n{}", excerpt.trim_end()));
-            }
-        }
-    }
-    Ok(text)
+    Ok(verify::render_verify_report(&outcome))
 }
 
 fn tool_spec_audit(
@@ -513,6 +538,33 @@ fn tool_spec_close(
 
 fn tool_definitions() -> Vec<Value> {
     vec![
+        json!({
+            "name": "spec_find",
+            "description": "Call before starting a task: finds its spec by issue key or a few words. Returns a template to fill in when there is none.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "spec_put",
+            "description": "Store a task spec in the format of the spec_find template. To change one, edit the spec_show output and keep its rev. Returns what is still missing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "spec_show",
+            "description": "Read a task spec: goal, current state, scope, solution options, criteria with tests, open questions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "spec_id": { "type": "string" } },
+                "required": ["spec_id"]
+            }
+        }),
         json!({
             "name": "spec_init",
             "description": "Create a specification atomically with optional initial guardrails and acceptance criteria.",
@@ -794,6 +846,9 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "spec_find",
+                "spec_put",
+                "spec_show",
                 "spec_init",
                 "spec_guardrails",
                 "spec_record_decision",
