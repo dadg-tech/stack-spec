@@ -7,7 +7,7 @@ use crate::error::Result;
 use crate::ir::fit_to_budget;
 use crate::model::{AcStatus, Spec, SpecStatus};
 use crate::query::current_specs;
-use crate::scope::glob_matches_paths;
+use crate::scope::{self, glob_matches_paths};
 use crate::task;
 use crate::verify::digest::refresh_staleness;
 use serde::{Deserialize, Serialize};
@@ -29,24 +29,46 @@ pub struct ContextProjection {
     pub rendered: String,
 }
 
-/// Paths relative to the workspace. A directory also stands for its contents,
-/// so that `src/db` matches `src/db/**`.
-fn expand_paths(workspace: &Path, paths: &[String]) -> Vec<String> {
-    let root = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let mut expanded = Vec::new();
-    for path in paths {
-        let relative = Path::new(path)
-            .strip_prefix(&root)
-            .or_else(|_| Path::new(path).strip_prefix(workspace))
-            .unwrap_or(Path::new(path))
-            .to_string_lossy()
-            .into_owned();
-        if root.join(&relative).is_dir() {
-            expanded.push(format!("{}/_", relative.trim_end_matches('/')));
+/// The files and directories asked about, relative to the workspace.
+struct Target {
+    paths: Vec<String>,
+    /// The entries of `paths` that are directories; empty for the root.
+    dirs: Vec<String>,
+}
+
+impl Target {
+    fn new(workspace: &Path, paths: &[String]) -> Self {
+        let root = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let mut target = Self { paths: Vec::new(), dirs: Vec::new() };
+        for path in paths {
+            let relative = Path::new(path)
+                .strip_prefix(&root)
+                .or_else(|_| Path::new(path).strip_prefix(workspace))
+                .unwrap_or(Path::new(path));
+            let mut name = scope::normalize_path(&relative.to_string_lossy());
+            if name == "." {
+                name.clear();
+            }
+            if path.ends_with('/') || root.join(relative).is_dir() {
+                target.dirs.push(name.clone());
+            }
+            target.paths.push(name);
         }
-        expanded.push(relative);
+        target
     }
-    expanded
+
+    /// Whether any glob covers a path. A directory counts when a glob could
+    /// match something inside it: one rule too many is better than one missed.
+    fn touches(&self, globs: &[String]) -> Result<bool> {
+        if glob_matches_paths(globs, &self.paths)? {
+            return Ok(true);
+        }
+        Ok(globs.iter().any(|glob| {
+            let start = task::literal_prefix(glob);
+            let start = Path::new(if start == "." { "" } else { &start });
+            self.dirs.iter().any(|dir| start.starts_with(dir) || Path::new(dir).starts_with(start))
+        }))
+    }
 }
 
 fn scope_of(spec: &Spec) -> Vec<String> {
@@ -60,7 +82,7 @@ pub fn context(
     paths: &[String],
     max_tokens: usize,
 ) -> Result<ContextProjection> {
-    let paths = expand_paths(workspace, paths);
+    let target = Target::new(workspace, paths);
     let all = store.list_specs()?;
     let mut selected = match spec_id {
         Some(id) => vec![store.get_spec(id)?],
@@ -68,10 +90,10 @@ pub fn context(
     };
     // A lone task is the current one whatever files it touches. Among several,
     // the files decide.
-    if spec_id.is_none() && selected.len() > 1 && !paths.is_empty() {
+    if spec_id.is_none() && selected.len() > 1 && !target.paths.is_empty() {
         let mut matching = Vec::new();
         for spec in &selected {
-            if glob_matches_paths(&scope_of(spec), &paths)? {
+            if target.touches(&scope_of(spec))? {
                 matching.push(spec.clone());
             }
         }
@@ -84,7 +106,7 @@ pub fn context(
     let mut optional = Vec::new();
     for spec in &described {
         refresh_staleness(store, &spec.id, workspace)?;
-        describe(store, spec, &paths, &mut required, &mut optional)?;
+        describe(store, spec, &target, &mut required, &mut optional)?;
     }
     let mut other = Vec::new();
     if spec_id.is_none() {
@@ -105,8 +127,8 @@ pub fn context(
     } else if !other.is_empty() {
         optional.push(format!("other open: {}", other.join(", ")));
     }
-    if !paths.is_empty() {
-        learned(store, all.iter().filter(|spec| !is_described(spec)), &paths, &mut optional)?;
+    if !target.paths.is_empty() {
+        learned(store, all.iter().filter(|spec| !is_described(spec)), &target, &mut optional)?;
     }
 
     Ok(ContextProjection {
@@ -120,7 +142,7 @@ pub fn context(
 fn describe(
     store: &Store,
     spec: &Spec,
-    paths: &[String],
+    target: &Target,
     required: &mut Vec<String>,
     optional: &mut Vec<String>,
 ) -> Result<()> {
@@ -128,7 +150,7 @@ fn describe(
     required.extend(task::goal_lines(spec));
     let mut elsewhere = 0usize;
     for rule in store.list_active_constraints(&spec.id)? {
-        if glob_matches_paths(&rule.scope_globs, paths)? {
+        if target.touches(&rule.scope_globs)? {
             required.push(task::rule_line(&rule));
         } else {
             elsewhere += 1;
@@ -151,7 +173,7 @@ fn describe(
     }
     required.extend(task::gaps(spec, &acs).iter().map(|gap| task::line("gap", gap)));
     for dead_end in store.list_active_dead_ends(&spec.id)? {
-        if glob_matches_paths(&dead_end.scope_globs, paths)? {
+        if target.touches(&dead_end.scope_globs)? {
             optional.push(task::dead_end_line(&dead_end));
         }
     }
@@ -169,7 +191,7 @@ fn describe(
 fn learned<'a>(
     store: &Store,
     others: impl Iterator<Item = &'a Spec>,
-    paths: &[String],
+    target: &Target,
     optional: &mut Vec<String>,
 ) -> Result<()> {
     let mut others: Vec<&Spec> =
@@ -180,13 +202,13 @@ fn learned<'a>(
     for spec in others {
         for dead_end in store.list_active_dead_ends(&spec.id)? {
             if !dead_end.scope_globs.is_empty()
-                && glob_matches_paths(&dead_end.scope_globs, paths)?
+                && target.touches(&dead_end.scope_globs)?
             {
                 optional.push(task::dead_end_line(&dead_end));
             }
         }
         let scope = scope_of(spec);
-        if scope.is_empty() || !glob_matches_paths(&scope, paths)? {
+        if scope.is_empty() || !target.touches(&scope)? {
             continue;
         }
         for option in spec.brief.iter().flat_map(|brief| &brief.options) {
@@ -298,5 +320,21 @@ ac 2: looks fine | test: manual";
             let found = context(&mut store, dir.path(), None, &[path], 600).unwrap();
             assert_eq!(found.specs, ["auth"]);
         }
+    }
+
+    #[test]
+    fn a_directory_includes_rules_for_anything_inside_it() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src/auth")).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        put(&mut store, &AUTH.replace("must@src/ui/**", "must@src/auth/*.rs"));
+        put(&mut store, "@spec ui chore\ngoal: g\nin: web/**\nac 1: ok | test: true");
+        for path in ["src", "src/auth", "src/auth/", "."] {
+            let paths = [path.to_string()];
+            let found = context(&mut store, dir.path(), Some("auth"), &paths, 600).unwrap();
+            assert!(found.rendered.contains("no inline styles"), "{path}: {}", found.rendered);
+        }
+        let found = context(&mut store, dir.path(), None, &["src".to_string()], 600).unwrap();
+        assert_eq!(found.specs, ["auth"]);
     }
 }
