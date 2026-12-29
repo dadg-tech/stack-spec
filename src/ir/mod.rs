@@ -36,6 +36,16 @@ pub fn sanitize(input: &str) -> String {
     out
 }
 
+/// A command as printed on one line. Whitespace is part of a command, so it is
+/// only collapsed when line breaks leave no other choice.
+pub(crate) fn command_line(command: &str) -> String {
+    if command.contains(['\n', '\r']) {
+        sanitize(command)
+    } else {
+        command.trim().to_string()
+    }
+}
+
 fn sorted_unique(values: &[String]) -> Vec<String> {
     let mut items: Vec<String> = values
         .iter()

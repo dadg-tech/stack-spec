@@ -7,7 +7,7 @@
 
 use crate::db::Store;
 use crate::error::{Result, SpecError};
-use crate::ir::sanitize;
+use crate::ir::{command_line, sanitize};
 use crate::model::{
     AcStatus, AcceptanceCriterion, Brief, Constraint, ConstraintKind, DeadEnd, Decision,
     SolutionOption, Spec, SpecStatus, split_globs,
@@ -381,24 +381,24 @@ fn render(
     let empty = Brief::default();
     let brief = spec.brief.as_ref().unwrap_or(&empty);
     let mut lines = vec![header(spec)];
-    let mut push = |key: &str, value: &str| {
+    let push = |lines: &mut Vec<String>, key: &str, value: &str| {
         if !value.is_empty() {
             lines.push(format!("{key}: {}", sanitize(value)));
         }
     };
     if spec.title != spec.goal {
-        push("title", &spec.title);
+        push(&mut lines, "title", &spec.title);
     }
-    push("src", brief.source.as_deref().unwrap_or_default());
-    push("goal", &spec.goal);
+    push(&mut lines, "src", brief.source.as_deref().unwrap_or_default());
+    push(&mut lines, "goal", &spec.goal);
     for fact in &brief.now {
-        push("now", fact);
+        push(&mut lines, "now", fact);
     }
-    push("in", &spec.scope_modify.join(", "));
-    push("allow", &spec.scope_allow.join(", "));
-    push("deny", &spec.scope_forbid.join(", "));
+    push(&mut lines, "in", &spec.scope_modify.join(", "));
+    push(&mut lines, "allow", &spec.scope_allow.join(", "));
+    push(&mut lines, "deny", &spec.scope_forbid.join(", "));
     for item in &brief.out {
-        push("out", item);
+        push(&mut lines, "out", item);
     }
     for rule in constraints {
         let globs = if rule.scope_globs.is_empty() {
@@ -411,7 +411,7 @@ fn render(
             ConstraintKind::Ubiquitous if !globs.contains(' ') => format!("must{globs}"),
             kind => format!("guard {kind}{globs}"),
         };
-        push(&key, &rule.statement);
+        push(&mut lines, &key, &rule.statement);
     }
     for option in &brief.options {
         let mark = if option.chosen { "*" } else { "" };
@@ -420,40 +420,40 @@ fn render(
         } else {
             option.why.clone()
         };
-        push(&format!("opt {}{mark}", option.id), &with_note(&option.text, &note));
+        push(&mut lines, &format!("opt {}{mark}", option.id), &with_note(&option.text, &note));
     }
     for ac in acs {
         let state = match ac.status {
             AcStatus::Pending => String::new(),
             status => format!(" [{status}]"),
         };
-        let mut value = ac.description.clone();
+        let mut value = sanitize(&ac.description);
         if let Some(command) = &ac.verification_cmd {
-            value.push_str(&format!(" | test: {command}"));
+            value.push_str(&format!(" | test: {}", command_line(command)));
             if !ac.watched_paths.is_empty() {
                 value.push_str(&format!(" | watch: {}", ac.watched_paths.join(", ")));
             }
         } else if brief.manual.contains(&ac.code) {
             value.push_str(" | test: manual");
         }
-        push(&format!("ac {}{state}", ac.code), &value);
+        lines.push(format!("ac {}{state}: {value}", ac.code));
     }
-    push("kb", &spec.kb_refs.join(", "));
-    push("sym", &spec.symbol_refs.join(", "));
+    push(&mut lines, "kb", &spec.kb_refs.join(", "));
+    push(&mut lines, "sym", &spec.symbol_refs.join(", "));
     if spec.approval_required {
-        push("approval", if approved { "required (given)" } else { "required (missing)" });
+        push(&mut lines, "approval", if approved { "required (given)" } else { "required (missing)" });
     }
     for question in &brief.questions {
-        push("ask", question);
+        push(&mut lines, "ask", question);
     }
     for decision in decisions {
-        push("dec", &with_note(&decision.title, &decision.rationale));
+        push(&mut lines, "dec", &with_note(&decision.title, &decision.rationale));
     }
     for dead_end in dead_ends {
-        push("dead", &with_note(&dead_end.hypothesis, &dead_end.constraint_discovered));
+        push(&mut lines, "dead", &with_note(&dead_end.hypothesis, &dead_end.constraint_discovered));
     }
     for gap in gaps {
-        push("gap", gap);
+        push(&mut lines, "gap", gap);
     }
     lines.join("\n")
 }
@@ -487,7 +487,9 @@ pub fn find(store: &Store, query: &str) -> Result<FindProjection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Check, CheckExecutor, CheckPhase};
     use crate::verify::approval::approve;
+    use crate::verify::{AuditVerdict, audit};
     use tempfile::tempdir;
 
     const DOC: &str = "\
@@ -616,5 +618,37 @@ ask: -";
             .replace("test: true", "test: echo");
         let view = put_doc(&mut store, &edited).unwrap();
         assert!(view.rendered.contains("approval: required (missing)"), "{}", view.rendered);
+    }
+
+    #[test]
+    fn whitespace_in_a_command_is_kept_and_counts_as_a_change() {
+        let mut store = Store::open_in_memory().unwrap();
+        let text = "@spec t chore\ngoal: g\nin: src/**\nac 1: a | test: test 'a  b' = 'a b'";
+        let shown = put_doc(&mut store, text).unwrap().rendered;
+        assert!(shown.contains("test 'a  b' = 'a b'"), "{shown}");
+        put_doc(&mut store, &shown.replace("'a  b'", "'a b'")).unwrap();
+        let acs = store.list_active_acs("t").unwrap();
+        assert_eq!(acs[0].verification_cmd.as_deref(), Some("test 'a b' = 'a b'"));
+    }
+
+    #[test]
+    fn checks_of_a_removed_criterion_do_not_block_the_audit() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        let text = "@spec t chore\ngoal: g\nac 1: old | test: false | watch: src\nac 2: ok | test: manual";
+        let view = put(&mut store, dir.path(), text).unwrap();
+        let mut check =
+            Check::new("t", CheckPhase::After, "false", 1, false, 1, "digest");
+        check.ac_id = Some(view.acceptance[0].id.clone());
+        check.executor = CheckExecutor::Harness;
+        store.record_check(&check).unwrap();
+        let verdict = |store: &mut Store| audit(store, "t", dir.path(), None).unwrap().verdict;
+        assert_eq!(verdict(&mut store), AuditVerdict::Fail);
+
+        let shown = super::view(&store, "t").unwrap().rendered;
+        let edited: Vec<&str> = shown.lines().filter(|line| !line.starts_with("ac 1")).collect();
+        put(&mut store, dir.path(), &edited.join("\n")).unwrap();
+        assert_eq!(verdict(&mut store), AuditVerdict::Pass);
+        assert_eq!(store.list_checks("t").unwrap().len(), 1);
     }
 }
