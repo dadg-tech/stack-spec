@@ -4,15 +4,15 @@
 //! newline-delimited responses to a writer. Notifications (requests without an
 //! `id` field) never produce a response.
 
+use crate::context;
 use crate::db::Store;
 use crate::error::Result;
-use crate::ir::{dead_end_line, decision_line, render_compact};
 use crate::model::{
-    AcceptanceCriterion, CheckExecutor, CheckPhase, Constraint, DeadEnd, Decision, Spec, SpecStatus,
+    CheckExecutor, CheckPhase, DeadEnd, Decision,
 };
 use crate::query;
 use crate::task;
-use crate::verify::approval::{is_approved, set_contract_entries};
+use crate::verify::approval::is_approved;
 use crate::verify::{self, VerifyRequest};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -203,11 +203,8 @@ fn handle_tools_call(
         "spec_find" => tool_spec_find(store, &args),
         "spec_put" => tool_spec_put(store, &args),
         "spec_show" => tool_spec_show(store, &args),
-        "spec_init" => tool_spec_init(store, &args),
-        "spec_guardrails" => tool_spec_guardrails(store, &args),
-        "spec_record_decision" => tool_spec_record_decision(store, &args),
-        "spec_record_dead_end" => tool_spec_record_dead_end(store, &args),
-        "spec_trace" => tool_spec_trace(store, &args),
+        "spec_context" => tool_spec_context(store, &args),
+        "spec_record" => tool_spec_record(store, &args),
         "spec_why" => tool_spec_why(store, &args),
         "spec_verify" => tool_spec_verify(store, &args),
         "spec_audit" => tool_spec_audit(store, &args),
@@ -331,134 +328,59 @@ fn tool_spec_show(
     store: &mut Store,
     args: &Map<String, Value>,
 ) -> std::result::Result<String, ToolError> {
-    let spec_id = param_str(args, "spec_id")?;
+    let id = param_str(args, "id")?;
     let workspace = workspace_of(store);
-    Ok(task::show(store, &workspace, &spec_id)?.rendered)
+    Ok(task::show_any(store, &workspace, &id)?.rendered)
 }
 
-fn tool_spec_init(
+fn tool_spec_context(
     store: &mut Store,
     args: &Map<String, Value>,
 ) -> std::result::Result<String, ToolError> {
-    let title = param_str(args, "title")?;
-    let goal = param_str(args, "goal")?;
-    let mut spec = Spec::new(title, goal);
-    if let Some(id) = opt_str(args, "id")? {
-        spec.id = id;
-    }
-    if let Some(status) = opt_str(args, "status")? {
-        spec.status = status
-            .parse::<SpecStatus>()
-            .map_err(|err| ToolError::Params(format!("invalid params: {err}")))?;
-    }
-    spec.scope_allow = str_array(args, "allow")?;
-    spec.scope_modify = str_array(args, "modify")?;
-    spec.scope_forbid = str_array(args, "forbid")?;
-    spec.kb_refs = str_array(args, "kb_refs")?;
-    spec.symbol_refs = str_array(args, "symbol_refs")?;
-
-    let mut constraints = Vec::new();
-    for raw in str_array(args, "guards")? {
-        constraints.push(
-            Constraint::parse(&spec.id, &raw)
-                .map_err(|err| ToolError::Params(format!("invalid params: {err}")))?,
-        );
-    }
-    let mut acceptance = Vec::new();
-    for raw in str_array(args, "acs")? {
-        let (code, description) = raw.split_once(':').ok_or_else(|| {
-            ToolError::Params(format!(
-                "invalid params: invalid ac value {raw:?}; expected CODE:DESCRIPTION"
-            ))
-        })?;
-        acceptance.push(AcceptanceCriterion::new(
-            &spec.id,
-            code.trim(),
-            description.trim(),
-            None,
-        ));
-    }
-    set_contract_entries(
-        &mut acceptance,
-        &str_array(args, "ac_cmds")?,
-        &str_array(args, "ac_watches")?,
-    )
-    .map_err(|err| ToolError::Params(format!("invalid params: {err}")))?;
-
-    store.create_spec_with_children(&spec, &constraints, &acceptance)?;
-    let constraints = store.list_active_constraints(&spec.id)?;
-    let acceptance = store.list_active_acs(&spec.id)?;
-    Ok(render_compact(
-        &spec,
-        &constraints,
-        &acceptance,
-        &[],
-        &[],
-        &[],
-        None,
-    ))
-}
-
-fn tool_spec_guardrails(
-    store: &mut Store,
-    args: &Map<String, Value>,
-) -> std::result::Result<String, ToolError> {
-    let spec_id = opt_str(args, "spec_id")?;
     let paths = str_array(args, "paths")?;
-    let budget = opt_usize(args, "budget")?;
-    let projection = query::guardrails(store, spec_id.as_deref(), &paths, budget)?;
-    Ok(projection.rendered)
+    let spec_id = opt_str(args, "spec_id")?;
+    let budget = opt_usize(args, "max_tokens")?.unwrap_or(context::DEFAULT_TOKENS);
+    let workspace = workspace_of(store);
+    let found = context::context(store, &workspace, spec_id.as_deref(), &paths, budget)?;
+    Ok(found.rendered)
 }
 
-fn tool_spec_record_decision(
+fn tool_spec_record(
     store: &mut Store,
     args: &Map<String, Value>,
 ) -> std::result::Result<String, ToolError> {
     let spec_id = param_str(args, "spec_id")?;
-    let title = param_str(args, "title")?;
-    let rationale = param_str(args, "rationale")?;
-    let mut decision = Decision::new(&spec_id, &title, &rationale);
-    decision.alternatives_rejected = str_array(args, "alternatives_rejected")?;
-    decision.kb_refs = str_array(args, "kb_refs")?;
-    decision.symbol_refs = str_array(args, "symbol_refs")?;
-    match opt_str(args, "supersedes")? {
-        Some(old_id) => store.supersede_decision(&old_id, &decision)?,
-        None => store.record_decision(&decision)?,
+    let text = param_str(args, "text")?;
+    let why = param_str(args, "why")?;
+    let replaces = match opt_str(args, "replaces")? {
+        Some(id) => Some(store.resolve_record(&id)?.0),
+        None => None,
+    };
+    match param_str(args, "kind")?.as_str() {
+        "decision" => {
+            let mut decision = Decision::new(&spec_id, &text, &why);
+            decision.alternatives_rejected = str_array(args, "rejected")?;
+            decision.kb_refs = str_array(args, "kb_refs")?;
+            decision.symbol_refs = str_array(args, "symbol_refs")?;
+            match replaces {
+                Some(old) => store.supersede_decision(&old, &decision)?,
+                None => store.record_decision(&decision)?,
+            }
+            Ok(task::decision_line(&decision))
+        }
+        "dead_end" => {
+            let mut dead_end = DeadEnd::new(&spec_id, &text, &why, param_str(args, "rule")?);
+            dead_end.scope_globs = str_array(args, "files")?;
+            match replaces {
+                Some(old) => store.supersede_dead_end(&old, &dead_end)?,
+                None => store.record_dead_end(&dead_end)?,
+            }
+            Ok(task::dead_end_line(&dead_end))
+        }
+        other => Err(ToolError::Params(format!(
+            "invalid params: kind must be decision or dead_end, got {other:?}"
+        ))),
     }
-    Ok(decision_line(&decision))
-}
-
-fn tool_spec_record_dead_end(
-    store: &mut Store,
-    args: &Map<String, Value>,
-) -> std::result::Result<String, ToolError> {
-    let spec_id = param_str(args, "spec_id")?;
-    let hypothesis = param_str(args, "hypothesis")?;
-    let failure_signal = param_str(args, "failure_signal")?;
-    let constraint_discovered = param_str(args, "constraint_discovered")?;
-    let mut dead_end = DeadEnd::new(
-        &spec_id,
-        &hypothesis,
-        &failure_signal,
-        &constraint_discovered,
-    );
-    dead_end.scope_globs = str_array(args, "scope_globs")?;
-    dead_end.evidence_check_id = opt_str(args, "evidence_check_id")?;
-    match opt_str(args, "supersedes")? {
-        Some(old_id) => store.supersede_dead_end(&old_id, &dead_end)?,
-        None => store.record_dead_end(&dead_end)?,
-    }
-    Ok(dead_end_line(&dead_end))
-}
-
-fn tool_spec_trace(
-    store: &mut Store,
-    args: &Map<String, Value>,
-) -> std::result::Result<String, ToolError> {
-    let spec_id = param_str(args, "spec_id")?;
-    let budget = opt_usize(args, "budget")?;
-    let projection = query::trace(store, &spec_id, budget)?;
-    Ok(projection.rendered)
 }
 
 fn tool_spec_why(
@@ -557,109 +479,44 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "spec_show",
-            "description": "Read a task spec: goal, current state, scope, solution options, criteria with tests, open questions.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "spec_id": { "type": "string" } },
-                "required": ["spec_id"]
-            }
-        }),
-        json!({
-            "name": "spec_init",
-            "description": "Create a specification atomically with optional initial guardrails and acceptance criteria.",
+            "name": "spec_context",
+            "description": "What applies to the files you are about to change: the current task, its rules and open criteria, and what earlier work learned. Reports required lines that exceed max_tokens.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "title": { "type": "string" },
-                    "goal": { "type": "string" },
-                    "id": { "type": "string" },
-                    "status": { "type": "string", "enum": ["draft", "active", "closed", "archived"] },
-                    "allow": { "type": "array", "items": { "type": "string" } },
-                    "modify": { "type": "array", "items": { "type": "string" } },
-                    "forbid": { "type": "array", "items": { "type": "string" } },
-                    "kb_refs": { "type": "array", "items": { "type": "string" } },
-                    "symbol_refs": { "type": "array", "items": { "type": "string" } },
-                    "guards": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Guards as KIND:STATEMENT, or KIND@GLOB[,GLOB]:STATEMENT to apply only to matching paths"
-                    },
-                    "acs": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Acceptance criteria in CODE:DESCRIPTION format"
-                    },
-                    "ac_cmds": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Verification commands in CODE:COMMAND format. A person must approve them with `stack-spec approve` before results count as proof"
-                    },
-                    "ac_watches": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Files or directories in CODE:PATH format whose changes make the proof stale"
-                    }
-                },
-                "required": ["title", "goal"]
-            }
-        }),
-        json!({
-            "name": "spec_guardrails",
-            "description": "Show active guardrails relevant to workspace paths.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "spec_id": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } },
-                    "budget": { "type": "integer", "minimum": 0 }
+                    "spec_id": { "type": "string" },
+                    "max_tokens": { "type": "integer", "minimum": 0 }
                 }
             }
         }),
         json!({
-            "name": "spec_record_decision",
-            "description": "Record a decision, optionally superseding an older decision.",
+            "name": "spec_show",
+            "description": "Read one item in full: a spec by id, a criterion with its last check as SPEC/CODE, or a record by the id shown next to it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }
+        }),
+        json!({
+            "name": "spec_record",
+            "description": "Record a decision, or a dead end so nobody repeats it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "spec_id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "rationale": { "type": "string" },
-                    "alternatives_rejected": { "type": "array", "items": { "type": "string" } },
+                    "kind": { "type": "string", "enum": ["decision", "dead_end"] },
+                    "text": { "type": "string", "description": "What was decided or tried" },
+                    "why": { "type": "string", "description": "Reason for the decision, or how the attempt failed" },
+                    "rule": { "type": "string", "description": "dead_end: what to do instead; required" },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "dead_end: globs it applies to" },
+                    "rejected": { "type": "array", "items": { "type": "string" }, "description": "decision: alternatives" },
                     "kb_refs": { "type": "array", "items": { "type": "string" } },
                     "symbol_refs": { "type": "array", "items": { "type": "string" } },
-                    "supersedes": { "type": "string" }
+                    "replaces": { "type": "string", "description": "Id of the record this one replaces" }
                 },
-                "required": ["spec_id", "title", "rationale"]
-            }
-        }),
-        json!({
-            "name": "spec_record_dead_end",
-            "description": "Record a dead end, optionally superseding an older dead end.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "spec_id": { "type": "string" },
-                    "hypothesis": { "type": "string" },
-                    "failure_signal": { "type": "string" },
-                    "constraint_discovered": { "type": "string" },
-                    "scope_globs": { "type": "array", "items": { "type": "string" } },
-                    "evidence_check_id": { "type": "string" },
-                    "supersedes": { "type": "string" }
-                },
-                "required": ["spec_id", "hypothesis", "failure_signal", "constraint_discovered"]
-            }
-        }),
-        json!({
-            "name": "spec_trace",
-            "description": "Show acceptance criteria mapped to their latest evidence checks.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "spec_id": { "type": "string" },
-                    "budget": { "type": "integer", "minimum": 0 }
-                },
-                "required": ["spec_id"]
+                "required": ["spec_id", "kind", "text", "why"]
             }
         }),
         json!({
@@ -780,55 +637,12 @@ mod tests {
                 &initialized,
                 &list,
                 &ping,
-                &call_tool(
-                    10,
-                    "spec_init",
-                    json!({
-                        "title": "Search",
-                        "goal": "Find things",
-                        "id": "spec-mcp",
-                        "status": "active",
-                        "allow": ["src/**"],
-                        "kb_refs": ["kb://search"],
-                        "symbol_refs": ["search_fts"],
-                        "guards": ["ubiquitous:Index must be tokenized"],
-                        "acs": ["AC-1:Search returns hits"]
-                    }),
-                ),
-                &call_tool(
-                    11,
-                    "spec_guardrails",
-                    json!({ "spec_id": "spec-mcp", "paths": ["src/db/x.rs"] }),
-                ),
-                &call_tool(
-                    12,
-                    "spec_record_decision",
-                    json!({
-                        "spec_id": "spec-mcp",
-                        "title": "Use FTS5",
-                        "rationale": "Bundled and fast",
-                        "alternatives_rejected": ["LIKE queries"],
-                        "kb_refs": ["kb://fts"],
-                        "symbol_refs": ["search_fts"]
-                    }),
-                ),
-                &call_tool(
-                    13,
-                    "spec_record_dead_end",
-                    json!({
-                        "spec_id": "spec-mcp",
-                        "hypothesis": "Use LIKE scans",
-                        "failure_signal": "Slow at scale",
-                        "constraint_discovered": "Need an index",
-                        "scope_globs": ["src/**"]
-                    }),
-                ),
-                &call_tool(14, "spec_trace", json!({ "spec_id": "spec-mcp" })),
-                &call_tool(
-                    15,
-                    "spec_why",
-                    json!({ "query": "tokenized", "spec_id": "spec-mcp" }),
-                ),
+                &call_tool(10, "spec_put", json!({ "text": "@spec spec-mcp chore\ngoal: find things\nin: src/**\nmust: index must be tokenized\nac 1: search returns hits | test: cargo test search" })),
+                &call_tool(11, "spec_context", json!({ "paths": ["src/db/x.rs"] })),
+                &call_tool(12, "spec_record", json!({ "spec_id": "spec-mcp", "kind": "decision", "text": "Use FTS5", "why": "Bundled and fast", "rejected": ["LIKE queries"], "kb_refs": ["kb://fts"] })),
+                &call_tool(13, "spec_record", json!({ "spec_id": "spec-mcp", "kind": "dead_end", "text": "Use LIKE scans", "why": "Slow at scale", "rule": "Need an index", "files": ["src/**"] })),
+                &call_tool(14, "spec_show", json!({ "id": "spec-mcp" })),
+                &call_tool(15, "spec_why", json!({ "query": "tokenized", "spec_id": "spec-mcp" })),
             ],
         );
 
@@ -848,16 +662,13 @@ mod tests {
             vec![
                 "spec_find",
                 "spec_put",
+                "spec_context",
                 "spec_show",
-                "spec_init",
-                "spec_guardrails",
-                "spec_record_decision",
-                "spec_record_dead_end",
-                "spec_trace",
+                "spec_record",
                 "spec_why",
                 "spec_verify",
                 "spec_audit",
-                "spec_close"
+                "spec_close",
             ]
         );
         for tool in tools {
@@ -872,18 +683,15 @@ mod tests {
             let text = response["result"]["content"][0]["text"].as_str().unwrap();
             assert!(!text.is_empty());
         }
-        let init_text = responses[3]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(init_text.contains("@spec spec-mcp [active]"));
-        let guard_text = responses[4]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(guard_text.contains("Index must be tokenized"));
-        let decision_text = responses[5]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(decision_text.contains("Use FTS5"));
-        let dead_text = responses[6]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(dead_text.contains("Use LIKE scans"));
-        let trace_text = responses[7]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(trace_text.contains("@ac AC-1"));
-        let why_text = responses[8]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(why_text.contains("@guard"));
+        let text = |index: usize| {
+            responses[index]["result"]["content"][0]["text"].as_str().unwrap().to_string()
+        };
+        assert_eq!(text(3), "@spec spec-mcp [ready] chore rev=1");
+        assert!(text(4).contains("must: index must be tokenized"));
+        assert!(text(5).contains("Use FTS5"));
+        assert!(text(6).contains("Use LIKE scans"));
+        assert!(text(7).contains("ac 1: search returns hits") && text(7).contains("Use FTS5"));
+        assert!(text(8).contains("@guard"));
     }
 
     #[test]
@@ -901,9 +709,9 @@ mod tests {
             "method": "ping"
         })
         .to_string();
-        let missing_params = call_tool(4, "spec_trace", json!({}));
+        let missing_params = call_tool(4, "spec_show", json!({}));
         let unknown_tool = call_tool(5, "nope", json!({}));
-        let domain_error = call_tool(6, "spec_trace", json!({ "spec_id": "missing" }));
+        let domain_error = call_tool(6, "spec_show", json!({ "id": "missing" }));
 
         let responses = run_session(
             &mut store,
@@ -933,21 +741,30 @@ mod tests {
     }
 
     #[test]
-    fn spec_init_rejects_bad_children_atomically() {
+    fn records_validate_their_kind_and_replace_by_short_id() {
         let mut store = Store::open_in_memory().unwrap();
-        let bad = call_tool(
-            1,
-            "spec_init",
-            json!({
-                "title": "Atomic",
-                "goal": "All or nothing",
-                "id": "spec-atomic",
-                "guards": ["ubiquitous:ok", "missing-colon"]
-            }),
+        let record = |fields: Value| {
+            let mut args = json!({ "spec_id": "t", "text": "a", "why": "b" });
+            args.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            call_tool(1, "spec_record", args)
+        };
+        let put = call_tool(1, "spec_put", json!({ "text": "@spec t chore\ngoal: g" }));
+        let responses = run_session(
+            &mut store,
+            &[
+                &put,
+                &record(json!({ "kind": "note" })),
+                &record(json!({ "kind": "dead_end" })),
+                &record(json!({ "kind": "decision" })),
+            ],
         );
-        let responses = run_session(&mut store, &[&bad]);
-        assert_eq!(responses[0]["error"]["code"], -32602);
-        assert!(store.list_specs().unwrap().is_empty());
+        assert_eq!(responses[1]["error"]["code"], -32602);
+        assert_eq!(responses[2]["error"]["code"], -32602);
+        let line = responses[3]["result"]["content"][0]["text"].as_str().unwrap();
+        let id = line.trim_start_matches("dec ").split(':').next().unwrap().to_string();
+        run_session(&mut store, &[&record(json!({ "kind": "decision", "replaces": id }))]);
+        assert_eq!(store.list_active_decisions("t").unwrap().len(), 1);
+        assert_eq!(store.list_all_decisions("t").unwrap().len(), 2);
     }
 
     #[test]
@@ -999,13 +816,13 @@ mod tests {
         let null_ping = json!({"jsonrpc": "2.0", "id": 3, "method": "ping", "params": null});
         let null_args = call_tool(
             4,
-            "spec_guardrails",
+            "spec_context",
             json!({"spec_id": null, "paths": null}),
         );
         let null_rec = call_tool(
             5,
-            "spec_record_decision",
-            json!({"spec_id": "x", "title": "t", "rationale": "r", "kb_refs": null}),
+            "spec_record",
+            json!({"spec_id": "x", "kind": "decision", "text": "t", "why": "r", "kb_refs": null}),
         );
         let depth_zero = call_tool(6, "spec_why", json!({"query": "x", "depth": 0}));
         let depth_four = call_tool(7, "spec_why", json!({"query": "x", "depth": 4}));

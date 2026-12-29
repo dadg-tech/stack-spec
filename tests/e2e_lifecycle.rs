@@ -282,6 +282,11 @@ fn a_task_is_specified_once_and_closed_without_a_person() {
     assert!(run_ok(&repo, &db, &["show", "greet"]).contains("ac 1 [stale]"));
     run_ok(&repo, &db, &verify);
 
+    // Context gives the task's rules; one criterion can be read with its output.
+    let context = run_ok(&repo, &db, &["context", "src"]);
+    assert!(context.starts_with("@spec greet [ready]") && context.contains("passing: 1"), "{context}");
+    assert!(run_ok(&repo, &db, &["show", "greet/1"]).contains("--- stdout\nchecked"));
+
     // Commits made after the spec was written are still checked for scope.
     fs::write(repo.join("stray.txt"), "").unwrap();
     commit_all(&repo);
@@ -712,88 +717,22 @@ fn mcp_stdio_subprocess_round_trip() {
         .spawn()
         .expect("failed to spawn stack-spec mcp");
 
+    let call = |id: u64, name: &str, arguments: Value| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        })
+    };
     let requests = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
         json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "tools/call",
-            "params": {
-                "name": "spec_init",
-                "arguments": {
-                    "title": "Search",
-                    "goal": "Find things",
-                    "id": "spec-mcp",
-                    "status": "active",
-                    "allow": ["src/**"],
-                    "modify": ["src/**"],
-                    "forbid": ["secrets/**"],
-                    "kb_refs": ["kb://arch/spec"],
-                    "symbol_refs": ["Store::open"],
-                    "guards": ["unwanted:Never hard-delete history"],
-                    "acs": ["AC-1:Core check passes"]
-                }
-            }
-        }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {
-                "name": "spec_guardrails",
-                "arguments": {"spec_id": "spec-mcp", "paths": ["src/lib.rs"]}
-            }
-        }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 12,
-            "method": "tools/call",
-            "params": {
-                "name": "spec_record_decision",
-                "arguments": {
-                    "spec_id": "spec-mcp",
-                    "title": "Use SQLite FTS5",
-                    "rationale": "Fast bundled ranking",
-                    "alternatives_rejected": ["SQL LIKE"],
-                    "kb_refs": ["kb://sqlite"]
-                }
-            }
-        }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 13,
-            "method": "tools/call",
-            "params": {
-                "name": "spec_record_dead_end",
-                "arguments": {
-                    "spec_id": "spec-mcp",
-                    "hypothesis": "SQL LIKE search",
-                    "failure_signal": "Slow scan",
-                    "constraint_discovered": "Use FTS5",
-                    "scope_globs": ["src/**"]
-                }
-            }
-        }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 14,
-            "method": "tools/call",
-            "params": {
-                "name": "spec_trace",
-                "arguments": {"spec_id": "spec-mcp"}
-            }
-        }),
-        json!({
-            "jsonrpc": "2.0",
-            "id": 15,
-            "method": "tools/call",
-            "params": {
-                "name": "spec_why",
-                "arguments": {"query": "FTS5", "spec_id": "spec-mcp"}
-            }
-        }),
+        call(10, "spec_put", json!({ "text": "@spec spec-mcp chore\ngoal: find things\nin: src/**\nmust: index must be tokenized\nac 1: search returns hits | test: cargo test search" })),
+        call(11, "spec_context", json!({ "paths": ["src/db/x.rs"] })),
+        call(12, "spec_record", json!({ "spec_id": "spec-mcp", "kind": "decision", "text": "Use FTS5", "why": "Bundled and fast", "rejected": ["LIKE queries"], "kb_refs": ["kb://fts"] })),
+        call(13, "spec_record", json!({ "spec_id": "spec-mcp", "kind": "dead_end", "text": "Use LIKE scans", "why": "Slow at scale", "rule": "Need an index", "files": ["src/**"] })),
+        call(14, "spec_show", json!({ "id": "spec-mcp" })),
+        call(15, "spec_why", json!({ "query": "tokenized", "spec_id": "spec-mcp" })),
     ];
 
     let mut stdin = child.stdin.take().expect("stdin piped");
@@ -881,16 +820,13 @@ fn mcp_stdio_subprocess_round_trip() {
         vec![
             "spec_find",
             "spec_put",
+            "spec_context",
             "spec_show",
-            "spec_init",
-            "spec_guardrails",
-            "spec_record_decision",
-            "spec_record_dead_end",
-            "spec_trace",
+            "spec_record",
             "spec_why",
             "spec_verify",
             "spec_audit",
-            "spec_close"
+            "spec_close",
         ]
     );
 
@@ -907,5 +843,5 @@ fn mcp_stdio_subprocess_round_trip() {
         assert!(!text.is_empty());
     }
     let guard_text = responses[3]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(guard_text.contains("Never hard-delete history"));
+    assert!(guard_text.contains("index must be tokenized"));
 }

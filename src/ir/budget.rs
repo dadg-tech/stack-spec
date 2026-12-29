@@ -51,15 +51,12 @@ fn clip_to_budget(text: &str, limit: usize) -> String {
     text.chars().take(lo).collect()
 }
 
-/// Render static + dynamic lines within an optional token budget.
+/// Render required (static) and optional (dynamic) lines within a budget.
 ///
-/// * `max_tokens = None`: join everything with newlines.
-/// * `Some(limit)`: keep the static prefix intact (truncating static only if
-///   the static prefix itself exceeds the limit), then append dynamic lines
-///   while they fit. Dropped dynamic lines are summarized with
-///   `... (+N truncated)` within the budget; if even that marker cannot fit
-///   alongside the intact static prefix, the marker is omitted instead of
-///   evicting static lines.
+/// Required lines come first and in order, followed by the optional lines
+/// that fit. Anything left out is reported on a last line. That notice is
+/// added even when it exceeds the budget by a few tokens, because an agent
+/// must know that rules are missing. `None` renders everything.
 pub fn fit_to_budget(
     static_lines: &[String],
     dynamic_lines: &[String],
@@ -72,15 +69,11 @@ pub fn fit_to_budget(
         return join(&all);
     };
 
-    if limit == 0 {
-        return String::new();
-    }
-
     // Fit the static prefix strictly in order: stop at the first line that
     // does not fit so an overflowing `@spec` line never leaks later scope or
     // guard lines into the output.
     let mut static_kept: Vec<String> = Vec::new();
-    let mut static_truncated = false;
+    let mut static_missing = 0usize;
     for (index, line) in static_lines.iter().enumerate() {
         let candidate = if static_kept.is_empty() {
             line.clone()
@@ -97,11 +90,15 @@ pub fn fit_to_budget(
                     static_kept.push(clipped);
                 }
             }
-            static_truncated = true;
+            static_missing = static_lines.len() - index;
             break;
         }
     }
-    if static_truncated || static_kept.len() < static_lines.len() {
+    if static_missing > 0 {
+        static_kept.push(format!(
+            "! {static_missing} required lines omitted; the full set needs {} tokens",
+            count_tokens(&join(static_lines))
+        ));
         return join(&static_kept);
     }
     let static_text = join(&static_kept);
@@ -138,11 +135,8 @@ pub fn fit_to_budget(
             append_line(&mut candidate, line);
         }
         append_line(&mut candidate, &suffix);
-        if count_tokens(&candidate) <= limit {
+        if count_tokens(&candidate) <= limit || dynamic_kept.pop().is_none() {
             return candidate;
-        }
-        if dynamic_kept.pop().is_none() {
-            return static_text;
         }
     }
 }
@@ -191,13 +185,16 @@ mod tests {
         let d = vec!["@ac AC-1 [pending] d | cmd: - | checks: -".to_string()];
         let limit = 4;
         let rendered = fit_to_budget(&s, &d, Some(limit));
-        assert!(count_tokens(&rendered) <= limit);
-        assert!(!rendered.is_empty());
+        let (kept, notice) = rendered.split_once('\n').unwrap();
+        assert!(count_tokens(kept) <= limit && s[0].starts_with(kept));
+        assert!(notice.starts_with("! 1 required lines omitted"), "{notice}");
     }
 
     #[test]
-    fn zero_budget_produces_empty_output() {
-        assert_eq!(fit_to_budget(&["@spec a".to_string()], &[], Some(0)), "");
+    fn zero_budget_still_reports_missing_lines() {
+        let rendered = fit_to_budget(&["@spec a".to_string()], &[], Some(0));
+        assert!(rendered.starts_with("! 1 required lines omitted"), "{rendered}");
+        assert_eq!(fit_to_budget(&[], &[], Some(0)), "");
     }
 
     #[test]
@@ -218,8 +215,7 @@ mod tests {
         let limit = count_tokens(&static_text);
         let oversized = format!("@ac BIG [pending] {}", "x ".repeat(200));
         let rendered = fit_to_budget(&s, &[oversized], Some(limit));
-        assert_eq!(rendered, static_text);
-        assert!(rendered.starts_with("@spec a [active]\n@scope +[] ~[] ![]"));
+        assert_eq!(rendered, format!("{static_text}\n... (+1 truncated)"));
     }
 
     #[test]
@@ -235,7 +231,8 @@ mod tests {
         assert!(!rendered.contains("@guard"));
         assert!(!rendered.contains("@scope"));
         // The overflowing static line and everything after it are omitted.
-        assert_eq!(rendered, s[0]);
+        assert_eq!(rendered.lines().next(), Some(s[0].as_str()));
+        assert!(rendered.contains("! 2 required lines omitted"), "{rendered}");
     }
 
     #[test]

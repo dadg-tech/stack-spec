@@ -9,14 +9,15 @@ use crate::db::Store;
 use crate::error::{Result, SpecError};
 use crate::ir::{command_line, sanitize};
 use crate::model::{
-    AcStatus, AcceptanceCriterion, Brief, Constraint, ConstraintKind, DeadEnd, Decision,
+    AcStatus, AcceptanceCriterion, Brief, Check, Constraint, ConstraintKind, DeadEnd, Decision,
     SolutionOption, Spec, SpecStatus, split_globs,
 };
 use crate::scope;
-use crate::verify::approval::{is_approved, reject_globs};
+use crate::verify::approval::{is_approved, is_manual, reject_globs};
 use crate::verify::digest::{normalize_watched_paths, refresh_staleness};
 use crate::verify::git::head_sha;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::path::Path;
 
 /// Keeps specs from growing into documents.
@@ -238,7 +239,7 @@ pub fn parse(text: &str) -> Result<TaskDoc> {
                 constraints.push(Constraint::parse(&spec.id, &raw).map_err(at)?);
             }
             // Derived lines that `show` adds.
-            ("gap" | "dead" | "dec", "") => {}
+            ("gap" | "dead" | "dec", _) => {}
             (word, "") if word == "must" || word.starts_with("must@") => {
                 let globs = word.strip_prefix("must").unwrap_or_default();
                 let raw = format!("{}{globs}:{value}", ConstraintKind::Ubiquitous);
@@ -356,7 +357,7 @@ fn view(store: &Store, spec_id: &str) -> Result<TaskView> {
 }
 
 /// `@spec <id> [<state>] <kind> rev=<n>`
-fn header(spec: &Spec) -> String {
+pub(crate) fn header(spec: &Spec) -> String {
     let state = match spec.status {
         SpecStatus::Active => "ready",
         other => other.as_str(),
@@ -365,8 +366,102 @@ fn header(spec: &Spec) -> String {
     format!("@spec {} [{state}] {kind} rev={}", sanitize(&spec.id), spec.rev)
 }
 
+pub(crate) fn summary_line(spec: &Spec) -> String {
+    format!("{} | goal: {}", header(spec), sanitize(&spec.goal))
+}
+
+pub(crate) fn line(key: &str, value: &str) -> String {
+    format!("{key}: {}", sanitize(value))
+}
+
+fn push_line(lines: &mut Vec<String>, key: &str, value: &str) {
+    if !value.is_empty() {
+        lines.push(line(key, value));
+    }
+}
+
+/// Goal and boundaries.
+pub(crate) fn goal_lines(spec: &Spec) -> Vec<String> {
+    let mut lines = vec![line("goal", &spec.goal)];
+    push_line(&mut lines, "in", &spec.scope_modify.join(", "));
+    push_line(&mut lines, "allow", &spec.scope_allow.join(", "));
+    push_line(&mut lines, "deny", &spec.scope_forbid.join(", "));
+    for item in spec.brief.iter().flat_map(|brief| &brief.out) {
+        push_line(&mut lines, "out", item);
+    }
+    lines
+}
+
+pub(crate) fn rule_line(rule: &Constraint) -> String {
+    let globs = if rule.scope_globs.is_empty() {
+        String::new()
+    } else {
+        format!("@{}", rule.scope_globs.join(","))
+    };
+    let key = match rule.kind {
+        // A space in a glob would split the short key.
+        ConstraintKind::Ubiquitous if !globs.contains(' ') => format!("must{globs}"),
+        kind => format!("guard {kind}{globs}"),
+    };
+    line(&key, &rule.statement)
+}
+
 fn with_note(text: &str, note: &str) -> String {
     if note.is_empty() { text.to_string() } else { format!("{text} | {note}") }
+}
+
+pub(crate) fn option_line(option: &SolutionOption) -> String {
+    let mark = if option.chosen { "*" } else { "" };
+    let note = if option.rejected {
+        format!("rejected: {}", option.why)
+    } else {
+        option.why.clone()
+    };
+    line(&format!("opt {}{mark}", option.id), &with_note(&option.text, &note))
+}
+
+pub(crate) fn criterion_line(spec: &Spec, ac: &AcceptanceCriterion) -> String {
+    let state = match ac.status {
+        AcStatus::Pending => String::new(),
+        status => format!(" [{status}]"),
+    };
+    let mut value = sanitize(&ac.description);
+    if let Some(command) = &ac.verification_cmd {
+        value.push_str(&format!(" | test: {}", command_line(command)));
+        if !ac.watched_paths.is_empty() {
+            value.push_str(&format!(" | watch: {}", ac.watched_paths.join(", ")));
+        }
+    } else if is_manual(spec, ac) {
+        value.push_str(" | test: manual");
+    }
+    format!("ac {}{state}: {value}", ac.code)
+}
+
+/// Generated ids end in 16 hex digits; half of them are enough to look a
+/// record up and take fewer tokens.
+fn short_id(id: &str) -> &str {
+    match id.rsplit_once('-') {
+        Some((prefix, hash))
+            if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            &id[..prefix.len() + 9]
+        }
+        _ => id,
+    }
+}
+
+pub(crate) fn decision_line(decision: &Decision) -> String {
+    line(
+        &format!("dec {}", short_id(&decision.id)),
+        &with_note(&decision.title, &decision.rationale),
+    )
+}
+
+pub(crate) fn dead_end_line(dead_end: &DeadEnd) -> String {
+    line(
+        &format!("dead {}", short_id(&dead_end.id)),
+        &with_note(&dead_end.hypothesis, &dead_end.constraint_discovered),
+    )
 }
 
 fn render(
@@ -381,81 +476,110 @@ fn render(
     let empty = Brief::default();
     let brief = spec.brief.as_ref().unwrap_or(&empty);
     let mut lines = vec![header(spec)];
-    let push = |lines: &mut Vec<String>, key: &str, value: &str| {
-        if !value.is_empty() {
-            lines.push(format!("{key}: {}", sanitize(value)));
-        }
-    };
     if spec.title != spec.goal {
-        push(&mut lines, "title", &spec.title);
+        push_line(&mut lines, "title", &spec.title);
     }
-    push(&mut lines, "src", brief.source.as_deref().unwrap_or_default());
-    push(&mut lines, "goal", &spec.goal);
-    for fact in &brief.now {
-        push(&mut lines, "now", fact);
-    }
-    push(&mut lines, "in", &spec.scope_modify.join(", "));
-    push(&mut lines, "allow", &spec.scope_allow.join(", "));
-    push(&mut lines, "deny", &spec.scope_forbid.join(", "));
-    for item in &brief.out {
-        push(&mut lines, "out", item);
-    }
-    for rule in constraints {
-        let globs = if rule.scope_globs.is_empty() {
-            String::new()
-        } else {
-            format!("@{}", rule.scope_globs.join(","))
-        };
-        let key = match rule.kind {
-            // A space in a glob would split the short key.
-            ConstraintKind::Ubiquitous if !globs.contains(' ') => format!("must{globs}"),
-            kind => format!("guard {kind}{globs}"),
-        };
-        push(&mut lines, &key, &rule.statement);
-    }
-    for option in &brief.options {
-        let mark = if option.chosen { "*" } else { "" };
-        let note = if option.rejected {
-            format!("rejected: {}", option.why)
-        } else {
-            option.why.clone()
-        };
-        push(&mut lines, &format!("opt {}{mark}", option.id), &with_note(&option.text, &note));
-    }
-    for ac in acs {
-        let state = match ac.status {
-            AcStatus::Pending => String::new(),
-            status => format!(" [{status}]"),
-        };
-        let mut value = sanitize(&ac.description);
-        if let Some(command) = &ac.verification_cmd {
-            value.push_str(&format!(" | test: {}", command_line(command)));
-            if !ac.watched_paths.is_empty() {
-                value.push_str(&format!(" | watch: {}", ac.watched_paths.join(", ")));
-            }
-        } else if brief.manual.contains(&ac.code) {
-            value.push_str(" | test: manual");
-        }
-        lines.push(format!("ac {}{state}: {value}", ac.code));
-    }
-    push(&mut lines, "kb", &spec.kb_refs.join(", "));
-    push(&mut lines, "sym", &spec.symbol_refs.join(", "));
+    push_line(&mut lines, "src", brief.source.as_deref().unwrap_or_default());
+    lines.extend(goal_lines(spec));
+    lines.extend(brief.now.iter().map(|fact| line("now", fact)));
+    lines.extend(constraints.iter().map(rule_line));
+    lines.extend(brief.options.iter().map(option_line));
+    lines.extend(acs.iter().map(|ac| criterion_line(spec, ac)));
+    push_line(&mut lines, "kb", &spec.kb_refs.join(", "));
+    push_line(&mut lines, "sym", &spec.symbol_refs.join(", "));
     if spec.approval_required {
-        push(&mut lines, "approval", if approved { "required (given)" } else { "required (missing)" });
+        lines.push(format!("approval: required ({})", if approved { "given" } else { "missing" }));
     }
-    for question in &brief.questions {
-        push(&mut lines, "ask", question);
-    }
-    for decision in decisions {
-        push(&mut lines, "dec", &with_note(&decision.title, &decision.rationale));
-    }
-    for dead_end in dead_ends {
-        push(&mut lines, "dead", &with_note(&dead_end.hypothesis, &dead_end.constraint_discovered));
-    }
-    for gap in gaps {
-        push(&mut lines, "gap", gap);
-    }
+    lines.extend(brief.questions.iter().map(|question| line("ask", question)));
+    lines.extend(decisions.iter().map(decision_line));
+    lines.extend(dead_ends.iter().map(dead_end_line));
+    lines.extend(gaps.iter().map(|gap| line("gap", gap)));
     lines.join("\n")
+}
+
+/// Something looked up by id, with its data for `--json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shown {
+    pub data: Value,
+    pub rendered: String,
+}
+
+/// Show a spec by id, a criterion as `<spec>/<code>`, or any other record by
+/// its id or an unambiguous start of it. Records that were replaced can still
+/// be read and are marked `[replaced]`.
+pub fn show_any(store: &mut Store, workspace: &Path, id: &str) -> Result<Shown> {
+    match show(store, workspace, id) {
+        Ok(view) => {
+            return Ok(Shown { data: serde_json::to_value(&view)?, rendered: view.rendered });
+        }
+        Err(SpecError::NotFound(_)) => {}
+        Err(err) => return Err(err),
+    }
+    if let Some((spec_id, code)) = id.split_once('/') {
+        let view = show(store, workspace, spec_id)?;
+        let ac = view.acceptance.iter().find(|ac| ac.code == code);
+        let ac = ac.ok_or_else(|| SpecError::NotFound(format!("criterion {id}")))?;
+        let mut lines = vec![criterion_line(&view.spec, ac)];
+        let checks = store.list_checks(spec_id)?;
+        let last = checks.iter().rev().find(|check| check.ac_id.as_ref() == Some(&ac.id));
+        lines.extend(last.map(check_lines).unwrap_or_default());
+        let data = json!({ "acceptance": ac, "last_check": last });
+        return Ok(Shown { data, rendered: lines.join("\n") });
+    }
+
+    let (full, spec_id) = store.resolve_record(id)?;
+    let head = |replaced: bool| {
+        format!("@record {full} spec={spec_id}{}", if replaced { " [replaced]" } else { "" })
+    };
+    if let Some(item) = store.list_all_decisions(&spec_id)?.into_iter().find(|d| d.id == full) {
+        let mut lines = vec![head(item.t_invalid.is_some()), line("decided", &item.title)];
+        push_line(&mut lines, "why", &item.rationale);
+        lines.extend(item.alternatives_rejected.iter().map(|text| line("rejected", text)));
+        push_line(&mut lines, "kb", &item.kb_refs.join(", "));
+        push_line(&mut lines, "sym", &item.symbol_refs.join(", "));
+        return Ok(Shown { data: serde_json::to_value(&item)?, rendered: lines.join("\n") });
+    }
+    if let Some(item) = store.list_all_dead_ends(&spec_id)?.into_iter().find(|d| d.id == full) {
+        let mut lines = vec![head(item.t_invalid.is_some()), line("tried", &item.hypothesis)];
+        push_line(&mut lines, "failed", &item.failure_signal);
+        push_line(&mut lines, "rule", &item.constraint_discovered);
+        push_line(&mut lines, "files", &item.scope_globs.join(", "));
+        return Ok(Shown { data: serde_json::to_value(&item)?, rendered: lines.join("\n") });
+    }
+    if let Some(item) = store.list_all_constraints(&spec_id)?.into_iter().find(|c| c.id == full) {
+        let rendered = format!("{}\n{}", head(item.t_invalid.is_some()), rule_line(&item));
+        return Ok(Shown { data: serde_json::to_value(&item)?, rendered });
+    }
+    if let Some(item) = store.list_checks(&spec_id)?.into_iter().find(|c| c.id == full) {
+        let mut lines = vec![head(false)];
+        lines.extend(check_lines(&item));
+        return Ok(Shown { data: serde_json::to_value(&item)?, rendered: lines.join("\n") });
+    }
+    if let Some(item) = store.list_all_acs(&spec_id)?.into_iter().find(|ac| ac.id == full) {
+        let spec = store.get_spec(&spec_id)?;
+        let rendered =
+            format!("{}\n{}", head(item.t_invalid.is_some()), criterion_line(&spec, &item));
+        return Ok(Shown { data: serde_json::to_value(&item)?, rendered });
+    }
+    Err(SpecError::NotFound(format!("record {full} in this checkout")))
+}
+
+fn check_lines(check: &Check) -> Vec<String> {
+    let result = match (check.stale, check.passed) {
+        (true, _) => "stale".to_string(),
+        (false, true) => "passed".to_string(),
+        (false, false) => format!("failed, exit {}", check.exit_code),
+    };
+    let mut lines = vec![
+        format!("check: {} {result} in {} ms, {}", check.phase, check.duration_ms, check.executor),
+        format!("ran: {}", command_line(&check.command)),
+    ];
+    for (name, output) in [("stdout", &check.stdout_excerpt), ("stderr", &check.stderr_excerpt)] {
+        if !output.trim().is_empty() {
+            lines.push(format!("--- {name}\n{}", output.trim_end()));
+        }
+    }
+    lines
 }
 
 /// One-line result of `put`, followed by anything still missing.
@@ -477,7 +601,7 @@ pub fn find(store: &Store, query: &str) -> Result<FindProjection> {
     } else {
         specs
             .iter()
-            .map(|spec| format!("{} | goal: {}", header(spec), sanitize(&spec.goal)))
+            .map(summary_line)
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -650,5 +774,30 @@ ask: -";
         put(&mut store, dir.path(), &edited.join("\n")).unwrap();
         assert_eq!(verdict(&mut store), AuditVerdict::Pass);
         assert_eq!(store.list_checks("t").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn records_are_shown_by_short_id_and_replaced_ones_stay_readable() {
+        let mut store = Store::open_in_memory().unwrap();
+        put_doc(&mut store, DOC).unwrap();
+        let old = Decision::new("retry-dup", "key per order", "stable");
+        store.record_decision(&old).unwrap();
+        let shown = super::view(&store, "retry-dup").unwrap().rendered;
+        let short = short_id(&old.id);
+        assert!(shown.contains(&format!("dec {short}: key per order | stable")), "{shown}");
+        // Lines with record ids don't get in the way of an edit.
+        put_doc(&mut store, &shown).unwrap();
+
+        let new = Decision::new("retry-dup", "key per attempt group", "safer");
+        store.supersede_decision(&old.id, &new).unwrap();
+        let here = Path::new(".");
+        let mut get = |id: &str| show_any(&mut store, here, id).map(|shown| shown.rendered);
+        assert!(get(short).unwrap().contains("[replaced]\ndecided: key per order\nwhy: stable"));
+        assert!(!get(&new.id).unwrap().contains("[replaced]"));
+        assert!(get("retry-dup").unwrap().starts_with("@spec retry-dup"));
+        assert!(get("retry-dup/2").unwrap().contains("test: manual"));
+        assert!(get("retry-dup/9").is_err());
+        assert!(get("dec-").unwrap_err().to_string().contains("several"));
+        assert!(get("nope").is_err());
     }
 }

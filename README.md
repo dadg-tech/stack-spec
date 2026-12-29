@@ -33,6 +33,18 @@ stack-spec show retry-dup       # same format, plus evidence state
 - `watch` defaults to the paths in `in`. Input is limited to 4000 characters.
 - Approval is optional for these specs, and audits warn that nobody reviewed the tests. Add `approval: required` for risky work; edits can't remove it. Specs created with `init` always need approval.
 
+## Context for files
+
+```bash
+stack-spec context src/auth/refresh.rs   # at most 600 tokens; change with --budget
+stack-spec show retry-dup/1              # a criterion with its last check output
+stack-spec show dec-1a2b3c4d             # a record by the start of its id
+```
+
+`context` prints the current task's goal, scope, matching rules, chosen solution and open criteria. Dead ends, rejected solutions and decisions from other tasks on the same files follow while they fit. If required lines exceed the budget, the last line says how many are missing and how many tokens the full set needs.
+
+`stack-spec bench` measures this on generated histories of 5, 50 and 500 finished tasks. It does not measure whether agents finish real tasks faster.
+
 ## Architecture invariants
 
 - **Evidence over claims:** a criterion's command and watched paths are part of the spec, and a person approves them where approval is required. Only `stack-spec` running that exact contract proves the criterion; any other check is recorded as `agent_reported`. Changing the contract revokes approval and makes earlier evidence stale.
@@ -92,20 +104,19 @@ Databases from before approval existed are migrated in place. Their checks becom
 
 ## MCP server
 
-`stack-spec mcp` serves newline-delimited JSON-RPC 2.0 over stdio with twelve tools:
+`stack-spec mcp` serves newline-delimited JSON-RPC 2.0 over stdio with nine tools:
 
-- `spec_find`
-- `spec_put`
-- `spec_show`
-- `spec_init`
-- `spec_guardrails`
-- `spec_record_decision`
-- `spec_record_dead_end`
-- `spec_trace`
-- `spec_why`
-- `spec_verify`
-- `spec_audit`
-- `spec_close`
+| Tool | Use |
+| --- | --- |
+| `spec_find` | Before a task: its spec, or a template |
+| `spec_put` | Create or change a spec |
+| `spec_context` | Before editing: what applies to these files |
+| `spec_show` | One spec, criterion or record in full |
+| `spec_record` | Record a decision or dead end |
+| `spec_why` | Search records and follow their links |
+| `spec_verify`, `spec_audit`, `spec_close` | Prove and finish the work |
+
+Earlier versions also had `spec_init`, `spec_guardrails`, `spec_trace`, `spec_record_decision` and `spec_record_dead_end`. The tools above replace them; the CLI commands remain.
 
 `spec_verify` only runs commands a person approved, even where approval is optional, so an agent can't use it as a shell. `spec_close` has no way to force.
 
